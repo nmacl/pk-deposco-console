@@ -23,6 +23,9 @@ permissionset 60200 "PK Deposco Read API"
         page "PK Salesperson API" = X,
         codeunit "PK Transfer Ship Tracking Mgt" = X,
         codeunit "PK Transfer Deposco Status Mgt" = X,
+        // 2.24: Deposco status on purchase orders (bound action on the new header API page).
+        page "PK Purchase Order Header API" = X,
+        codeunit "PK Purch Deposco Status Mgt" = X,
         tabledata "PK Transfer Ship Tracking" = RIMD,
         tabledata "Transfer Shipment Header" = RM,
         tabledata "Salesperson/Purchaser" = R,

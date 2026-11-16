@@ -78,6 +78,28 @@ interface BcPurchaseOrderLine {
   itemVariantId: string;
 }
 
+// Mirror Deposco's order status — or the pollinator's last error — onto the PO card ("PK Deposco
+// Status" / "Status At", AL 2.24), written through the setDeposcoStatus bound action on
+// bmiPurchaseHeaders. Best-effort: a stamp failure never blocks the push or the receipt post.
+// ponytail: per-process memo so an unchanged status costs no call; AL's Apply also no-ops on equal.
+const stamped = new Map<string, string>();
+async function stampPoStatus(bcCfg: BcConfig, companyId: string, po: BcPurchaseOrder, status: string): Promise<void> {
+  const s = status.replace(/\s+/g, ' ').trim().slice(0, 50);
+  if (!s || stamped.get(po.number) === s) return;
+  try {
+    await authReq('post', `${bmiApiBase(bcCfg)}/companies(${companyId})/bmiPurchaseHeaders(${po.id})/Microsoft.NAV.setDeposcoStatus`,
+      await getBcToken(bcCfg), { data: { status: s } });
+    stamped.set(po.number, s);
+    console.log(`[po] ${po.number}: Deposco status → "${s}"`);
+  } catch (err) {
+    const e = err as AxiosError;
+    console.warn(`[po] ${po.number}: could not stamp Deposco status "${s}" (HTTP ${e.response?.status ?? '?'}) — AL 2.24 not published?`);
+  }
+}
+
+// The human-readable part of a BC/Deposco error body, for the status field.
+const shortErr = (body: string): string => /"(?:message|errorMessage)":"([^"]+)/.exec(body)?.[1]?.replace(/\s*CorrelationId:.*$/, '') ?? body;
+
 async function listReleasedWspPosAbove(
   base: string,
   token: string,
@@ -395,7 +417,8 @@ async function pullReceiptsForPo(
   deposcoCfg: DeposcoConfig,
   companyId: string,
   po: BcPurchaseOrder,
-): Promise<void> {
+  runId: number | null = null,
+): Promise<string | null> {
   const base = bcApiBase(bcCfg);
   let bcToken = await getBcToken(bcCfg);
   const bcLines = await getLines(base, bcToken, companyId, po.id);
@@ -405,13 +428,17 @@ async function pullReceiptsForPo(
   const deposcoOrderId = await lookupDeposcoOrderId(deposcoCfg, deposcoToken, '/orders/purchaseOrders', { number: po.number });
   if (deposcoOrderId === null) {
     console.log(`[pull] ${po.number}: not in Deposco yet, skipping receipt pull`);
-    return;
+    return null;
   }
+  // Deposco's own status (New / Receiving / Received …) is what the PO card shows when nothing is wrong.
+  const depStatus = await authReq<{ orderStatus?: string; purchaseOrder?: { orderStatus?: string } }>('get',
+    `${deposcoCfg.apiBase}/orders/purchaseOrders/${deposcoOrderId}`, deposcoToken)
+    .then((d) => d.orderStatus ?? d.purchaseOrder?.orderStatus ?? null).catch(() => null);
   const receipts = await fetchDeposcoReceipts(deposcoCfg, deposcoToken, deposcoOrderId);
   console.log(`[pull] ${po.number}: Deposco PO ${deposcoOrderId} | bc_lines=${bcLines.length} receipt_events=${receipts.length}`);
   if (bcLines.length === 0) {
     console.warn(`[pull] ${po.number}: ⚠ BC PO has 0 lines — nothing to receive against. Skipping.`);
-    return;
+    return depStatus;
   }
 
   const deposcoQtyBySequence = new Map<number, { item: string; qty: number; rawLineNumbers: Set<string> }>();
@@ -462,6 +489,16 @@ async function pullReceiptsForPo(
     console.log(`  seq=${seq} item=${item} deposco=${depQty} bc=${bcQty} delta=${delta} ${flag}`);
     if (delta > 0) {
       toReceive.push({ lineNo: seq, label: `seq${seq}/${bcLine.lineObjectNumber}`, quantity: delta });
+      // Over-receipt: Deposco took more than BC ordered. BC accepts it only with an Over-Receipt
+      // Code on the line (else "You cannot receive more than N units" and the whole receipt fails);
+      // either way purchasing needs to see it, because the PO quantity will no longer match the vendor.
+      const over = depQty - bcLine.quantity;
+      if (over > 0) {
+        const omsg = `overage: seq ${seq} item ${item} Deposco received ${depQty} vs ${bcLine.quantity} ordered (+${over})`;
+        console.warn(`  ⚠ ${omsg}`);
+        await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'post', status: 'desync', side: 'bc',
+          message: omsg, detail: { seq, item, ordered: bcLine.quantity, bcReceived: bcQty, deposco: depQty, over }, dedupeKey: dailyDedupe('po-over', po.number, `${seq}:${depQty}`) });
+      }
     } else if (delta === 0) {
       inSync++;
     } else {
@@ -484,7 +521,7 @@ async function pullReceiptsForPo(
     }
     console.log(`[pull] ${po.number}: nothing to post — ${parts.join('; ') || 'no actionable state'}`);
     bcToken; // silence unused
-    return;
+    return depStatus;
   }
   const total = toReceive.reduce((s, l) => s + l.quantity, 0);
   // Posting date = the newest Deposco receipt date among the lines being posted (one BC receipt
@@ -495,6 +532,7 @@ async function pullReceiptsForPo(
     : null;
   console.log(`[pull] ${po.number}: posting ${total} units across ${toReceive.length} line(s)${postingDate ? ` on ${postingDate} (${RECEIPT_POSTING_DATE})` : ''}`);
   await postReceiveOnly(bcCfg, companyId, po, toReceive, postingDate);
+  return depStatus;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -532,10 +570,14 @@ async function tick(bcCfg: BcConfig, deposcoCfg: DeposcoConfig): Promise<void> {
       failed++;
       const msg = `HTTP ${e.response?.status}: ${body.slice(0, 180)}`;
       await logEvent({ runId, worker: 'po', direction: 'bc->deposco', entityType: 'order', entityId: po.number, action: 'push', status: 'fail', side, message: msg, dedupeKey: dailyDedupe('po', po.number, msg) });
+      await stampPoStatus(bcCfg, companyId, po, `Push error: ${shortErr(body)}`);
     }
     try {
       const fresh = await getPoByNumber(base, await getBcToken(bcCfg), companyId, po.number);
-      if (fresh) await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, fresh);
+      if (fresh) {
+        const status = await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, fresh, runId);
+        if (status) await stampPoStatus(bcCfg, companyId, fresh, status);
+      }
     } catch (err) {
       const e = err as AxiosError;
       const body = JSON.stringify(e.response?.data ?? e.message).slice(0, 300);
@@ -543,6 +585,7 @@ async function tick(bcCfg: BcConfig, deposcoCfg: DeposcoConfig): Promise<void> {
       failed++;
       const pmsg = `receipt pull: ${body.slice(0, 170)}`;
       await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'pull', status: 'fail', side: 'bc', message: pmsg, dedupeKey: dailyDedupe('po-pull', po.number, pmsg) });
+      await stampPoStatus(bcCfg, companyId, po, `Receipt error: ${shortErr(body)}`);
     }
   }
 
@@ -567,7 +610,10 @@ async function main(): Promise<void> {
     if (!po) { console.error(`[sync] ${orderArg}: not found in BC purchaseOrders`); process.exit(1); }
     console.log(`[po] ${orderArg}: ${postOnly ? '' : 'push'}${!pushOnly && !postOnly ? '+' : ''}${pushOnly ? '' : 'receive'}`);
     if (!postOnly) await pushPo(bcCfg, deposcoCfg, companyId, po);
-    if (!pushOnly) await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, po);
+    if (!pushOnly) {
+      const status = await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, po);
+      if (status) await stampPoStatus(bcCfg, companyId, po, status);
+    }
     return;
   }
 

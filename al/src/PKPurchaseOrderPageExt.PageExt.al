@@ -12,6 +12,18 @@ pageextension 60233 "PK Purchase Order Ext" extends "Purchase Order"
                 Editable = false;
                 ToolTip = 'Reference of the last Deposco receipt pull posted against this order. Each Posted Purchase Receipt carries the ref of the pull that created it.';
             }
+            field("PK Deposco Status"; Rec."PK Deposco Status")
+            {
+                ApplicationArea = All;
+                Editable = false;
+                ToolTip = 'Deposco''s status for this order, or the last error the Deposco sync hit pushing it or posting its receipts. Written by the sync only.';
+            }
+            field("PK Deposco Status At"; Rec."PK Deposco Status At")
+            {
+                ApplicationArea = All;
+                Editable = false;
+                ToolTip = 'When the Deposco status was last updated by the sync.';
+            }
         }
     }
 }

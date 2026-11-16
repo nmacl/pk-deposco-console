@@ -19,5 +19,23 @@ tableextension 60233 "PK Purch Header Ext" extends "Purchase Header"
             DataClassification = CustomerContent;
             Editable = false;
         }
+        // 2.24: Deposco / pollinator status on the PO card + list, twin of the Transfer Header fields
+        // (PKTransferHeaderExt). Written ONLY by the middleware through setDeposcoStatus on
+        // "PK Purchase Order Header API". Holds Deposco's orderStatus while things are healthy and the
+        // pollinator's last push / receipt error otherwise, so purchasing sees a stuck PO without
+        // opening Deposco or the console. 60201/60202 have no twin on Purch. Rcpt. Header, so
+        // TransferFields does NOT copy them onto posted receipts (unlike 60200).
+        field(60201; "PK Deposco Status"; Text[50])
+        {
+            Caption = 'Deposco Status';
+            DataClassification = CustomerContent;
+            Editable = false;
+        }
+        field(60202; "PK Deposco Status At"; DateTime)
+        {
+            Caption = 'Deposco Status At';
+            DataClassification = CustomerContent;
+            Editable = false;
+        }
     }
 }
