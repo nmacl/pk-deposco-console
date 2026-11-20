@@ -27,9 +27,18 @@ table 60215 "PK Purch Receipt"
         // Posting Date alone (the pre-2.18 behaviour, which stamped the ORDER date on receipts
         // posted weeks later — the "received Aug 1st" item-ledger complaint).
         field(13; "Posting Date"; Date) { Caption = 'Posting Date'; }
+        // 2.26 overage spec. "origLineNo:qty" pairs: qty EXTRA units received on top of the original
+        // line's ordered quantity this posting. The codeunit grows (or creates) the one overage line
+        // that belongs to origLineNo and receives those units on it. The original line is never grown.
+        field(14; "Overage Lines"; Text[2048]) { Caption = 'Overage Lines'; }
+        // "itemNo|variantCode|locationCode:qty" pairs: items Deposco received that are not on the
+        // order at all. Grows (or creates) the one Deposco Added Item line for that item + variant.
+        field(15; "Added Lines"; Text[2048]) { Caption = 'Added Lines'; }
         field(20; "Posted Receipt No."; Code[20]) { Caption = 'Posted Receipt No.'; Editable = false; }
         field(21; "Lines Received"; Integer) { Caption = 'Lines Received'; Editable = false; }
         field(22; "Already Posted"; Boolean) { Caption = 'Already Posted'; Editable = false; }
+        // Purchase lines INSERTED by this posting (overage + added), not counting ones grown.
+        field(23; "Lines Added"; Integer) { Caption = 'Lines Added'; Editable = false; }
     }
 
     keys

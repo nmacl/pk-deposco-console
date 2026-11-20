@@ -215,14 +215,14 @@ export async function fetchDeposcoReceipts(cfg: DeposcoConfig, token: string, or
  * rollup). Returns { line, quantity } pairs.
  */
 export interface ReceivedResult {
-  lines: Array<{ line: number; quantity: number; itemNumber: string | null }>;
+  lines: Array<{ line: number; quantity: number; itemNumber: string | null; ordered: number | null }>;
   /** True when Deposco withheld some order lines (see nestedTruncated) — the caller must not
    *  treat what it got as the whole order. */
   truncated: boolean;
 }
 
 export async function fetchReceivedFromPurchaseOrder(cfg: DeposcoConfig, token: string, poId: number): Promise<ReceivedResult> {
-  interface PoLine { lineNumber?: string; receivedPackQuantity?: number; item?: { businessKey?: { number?: string } } }
+  interface PoLine { lineNumber?: string; receivedPackQuantity?: number; orderPackQuantity?: number; item?: { businessKey?: { number?: string } } }
   interface PoLines { data?: PoLine[]; complete?: boolean | null; pages?: number | null }
 
   // Sub-resource, walked to the end — the purchaseOrder detail's nested `orderLines` is capped at
@@ -245,7 +245,7 @@ export async function fetchReceivedFromPurchaseOrder(cfg: DeposcoConfig, token: 
   const lines: ReceivedResult['lines'] = [];
   for (const l of rows) {
     const line = parseInt((l.lineNumber ?? '').split('-').pop() ?? '', 10);
-    if (Number.isFinite(line)) lines.push({ line, quantity: l.receivedPackQuantity ?? 0, itemNumber: l.item?.businessKey?.number ?? null });
+    if (Number.isFinite(line)) lines.push({ line, quantity: l.receivedPackQuantity ?? 0, itemNumber: l.item?.businessKey?.number ?? null, ordered: l.orderPackQuantity ?? null });
   }
   return { lines, truncated: !complete };
 }

@@ -37,5 +37,23 @@ tableextension 60233 "PK Purch Header Ext" extends "Purchase Header"
             DataClassification = CustomerContent;
             Editable = false;
         }
+        // 2.26: totals across the lines the pollinator added (PKPurchLineExt), so finance can filter
+        // the Purchase Orders list to POs with any overage without opening each card.
+        field(60203; "PK Deposco Overage Qty"; Decimal)
+        {
+            Caption = 'Deposco Overage Qty';
+            FieldClass = FlowField;
+            CalcFormula = sum("Purchase Line".Quantity where("Document Type" = field("Document Type"), "Document No." = field("No."), "PK Deposco Overage" = const(true)));
+            Editable = false;
+            BlankZero = true;
+        }
+        field(60204; "PK Deposco Added Qty"; Decimal)
+        {
+            Caption = 'Deposco Added Qty';
+            FieldClass = FlowField;
+            CalcFormula = sum("Purchase Line".Quantity where("Document Type" = field("Document Type"), "Document No." = field("No."), "PK Deposco Added Item" = const(true)));
+            Editable = false;
+            BlankZero = true;
+        }
     }
 }

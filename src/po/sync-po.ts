@@ -7,7 +7,9 @@
  *      - Push BC → Deposco: POST /orders/purchaseOrders (creates Deposco PO)
  *      - Pull Deposco → BC: aggregate /receipts, diff vs BC receivedQuantity,
  *        post receive-only via bmiPurchaseReceipts (AL: PK Purch Receive Mgt) —
- *        one POST per pull, tagged RCPT-{poNo}-{epoch} on the posted receipt
+ *        one POST per pull, tagged RCPT-{poNo}-{epoch} on the posted receipt.
+ *        Overage spec (2026-11-18): units past a line's ordered qty and items not on the PO
+ *        land on lines BC adds (flagged Deposco Overage / Deposco Added Item) — see ./plan.ts
  *
  * Env:
  *   SYNC_INTERVAL_MS  (default 60000)   — sleep between ticks
@@ -21,7 +23,9 @@ import { getBcToken } from '../auth.js';
 import { getDeposcoToken, type DeposcoConfig } from '../deposco.js';
 import { loadBcConfig, loadDeposcoConfig, type SyncBcConfig } from '../sync/config.js';
 import { bcApiBase, bcOdataBase, bmiApiBase, getCompanyId, authReq } from '../sync/bc-client.js';
-import { postDeposcoOrder, lookupDeposcoOrderId, reopenDeposcoOrder, fetchDeposcoReceipts, latestReceiptDate, todayLocal, type PostResult } from '../sync/orders.js';
+import { postDeposcoOrder, lookupDeposcoOrderId, reopenDeposcoOrder, fetchDeposcoReceipts, fetchReceivedFromPurchaseOrder, latestReceiptDate, todayLocal, type PostResult } from '../sync/orders.js';
+import { resolveByWebshopCode } from '../sync/inventory.js';
+import { planReceipt, type ReceiptPlan } from './plan.js';
 import { ensureTradingPartner, partnerRef } from '../sync/partners.js';
 import { startRun, finishRun, logEvent, closeDb, dailyDedupe } from '../sync/db-log.js';
 
@@ -63,19 +67,6 @@ interface BcPurchaseOrder {
   orderDate: string;
   vendorNumber: string;
   vendorName: string;
-}
-
-interface BcPurchaseOrderLine {
-  id: string;
-  sequence: number;
-  lineObjectNumber: string;
-  description: string;
-  description2: string;
-  quantity: number;
-  receivedQuantity: number;
-  directUnitCost: number;
-  expectedReceiptDate: string;
-  itemVariantId: string;
 }
 
 // Mirror Deposco's order status — or the pollinator's last error — onto the PO card ("PK Deposco
@@ -146,17 +137,6 @@ async function isReleasedPurchaseOrder(odata: string, token: string, poNumber: s
   return (body.value ?? []).length > 0;
 }
 
-async function getLines(
-  base: string,
-  token: string,
-  companyId: string,
-  poId: string,
-): Promise<BcPurchaseOrderLine[]> {
-  const body = await authReq<{ value: BcPurchaseOrderLine[] }>('get',
-    `${base}/companies(${companyId})/purchaseOrders(${poId})/purchaseOrderLines`, token);
-  return body.value;
-}
-
 // A flattened purchase-order line from our sibling extension's bmiPurchaseOrderLines
 // read page (api/bmi/pk/v1.0). One GET returns location + webshopVariantCode + qty +
 // cost + expected date per line — replacing the old getLines + getLineLocations +
@@ -165,11 +145,17 @@ interface BmiPoLine {
   lineNo: number;
   type: string;
   itemNo: string;
+  variantCode: string;
   webshopVariantCode: string;
   locationCode: string;
   quantity: number;
+  quantityReceived: number;
   directUnitCost: number;
   expectedReceiptDate: string;
+  // AL 2.26 (PKPurchLineExt): lines the pollinator itself added. Never pushed; received against.
+  deposcoOverage: boolean;
+  deposcoAddedItem: boolean;
+  overageOfLineNo: number;
 }
 
 async function getBmiPurchaseOrderLines(cfg: BcConfig, companyId: string, poNumber: string): Promise<BmiPoLine[]> {
@@ -257,19 +243,22 @@ async function postPoChunk(
   return postDeposcoOrder(bcCfg, deposcoCfg, '/orders/purchaseOrders', payload, po.number, label, { worker: 'po' });
 }
 
+// Resolves true when Deposco refused the update (receiving in progress) AND BC's lines differ from
+// Deposco's — i.e. a BC edit was dropped. The tick surfaces that on the PO's Deposco Status.
 async function pushPo(
   bcCfg: BcConfig,
   deposcoCfg: DeposcoConfig,
   companyId: string,
   po: BcPurchaseOrder,
-): Promise<void> {
+  runId: number | null = null,
+): Promise<boolean> {
   // The scheduled list is Released-only, but the manual --order path fetches a PO directly from
   // the v2.0 API, whose status does not distinguish Open from Released. Recheck against OData at
   // the push boundary so Open POs cannot reach Deposco through the console.
   const released = await isReleasedPurchaseOrder(bcOdataBase(bcCfg), await getBcToken(bcCfg), po.number);
   if (!released) {
     console.log(`[push] ${po.number}: not Released, skipping (only Released purchase orders push)`);
-    return;
+    return false;
   }
   // Branch on whether Deposco already has this PO: create vs update.
   // Create gets orderStatus='New'; update omits orderStatus (Deposco rejects downgrades).
@@ -298,8 +287,11 @@ async function pushPo(
 
   // Only WMS-tracked item lines: Deposco doesn't fulfill dropship/decoration (non-WMS) or
   // non-item (G/L) lines. Fail-closed — anything else is dropped and logged.
+  // Flagged (overage / added-item) lines exist only because Deposco already received them —
+  // pushing them would give Deposco a phantom expected line.
   const isPushable = (l: BmiPoLine): boolean =>
-    l.type === 'Item' && WMS_LOCATIONS.has((l.locationCode ?? '').toUpperCase()) && !!l.webshopVariantCode;
+    l.type === 'Item' && WMS_LOCATIONS.has((l.locationCode ?? '').toUpperCase()) && !!l.webshopVariantCode
+    && !l.deposcoOverage && !l.deposcoAddedItem;
   const wmsLines = allLines.filter(isPushable);
   if (wmsLines.length < allLines.length) {
     const dropped = allLines.filter((l) => !isPushable(l))
@@ -308,7 +300,7 @@ async function pushPo(
   }
   if (wmsLines.length === 0) {
     console.log(`[push] ${po.number}: 0 WMS line(s) — skipping`);
-    return;
+    return false;
   }
 
   // Split into ≤MAX_PO_LINES chunks (Deposco caps lines per request). Same header
@@ -342,23 +334,50 @@ async function pushPo(
     // postPoChunk lazy-creates any missing items (404) and retries; returns 'skip'
     // when the PO is locked (Partial Receipt) — stop processing further chunks.
     const result = await postPoChunk(bcCfg, deposcoCfg, po, payload, label);
-    if (result === 'skip') return;
+    if (result === 'skip') return editDropped(deposcoCfg, deposcoToken, po, wmsLines, existing, runId);
   }
+  return false;
+}
+
+// Deposco refuses updates once receiving starts, and until 2.26 that skip was logged as a success,
+// so nobody could tell a BC edit never arrived (Jack's open question in the overage spec). Compare
+// what BC would have sent with what Deposco holds; only a real difference is a dropped edit.
+// ponytail: a Deposco line BC lacks counts as "deleted in BC" only when Deposco received 0 on it —
+// a line Deposco itself added at receiving has receipts, a line a rep deleted in BC does not.
+async function editDropped(deposcoCfg: DeposcoConfig, deposcoToken: string, po: BcPurchaseOrder, bcLines: BmiPoLine[], deposcoId: number | null, runId: number | null): Promise<boolean> {
+  if (deposcoId === null) return false;
+  const dep = await fetchReceivedFromPurchaseOrder(deposcoCfg, deposcoToken, deposcoId);
+  if (dep.truncated) return false;
+  const depByLine = new Map(dep.lines.map((l) => [l.line, l]));
+  const diffs: string[] = [];
+  for (const l of bcLines) {
+    const d = depByLine.get(l.lineNo);
+    if (!d) diffs.push(`line ${l.lineNo} ${l.webshopVariantCode} x${l.quantity} not in Deposco`);
+    else if (d.itemNumber && d.itemNumber.toUpperCase() !== l.webshopVariantCode.toUpperCase()) diffs.push(`line ${l.lineNo} is ${l.webshopVariantCode} in BC, ${d.itemNumber} in Deposco`);
+    else if (d.ordered !== null && d.ordered !== l.quantity) diffs.push(`line ${l.lineNo} ${l.webshopVariantCode} qty ${l.quantity} in BC, ${d.ordered} in Deposco`);
+  }
+  const bcLineNos = new Set(bcLines.map((l) => l.lineNo));
+  for (const d of dep.lines) if (!bcLineNos.has(d.line) && d.quantity === 0) diffs.push(`line ${d.line} ${d.itemNumber ?? '?'} deleted in BC, still expected in Deposco`);
+  if (diffs.length === 0) return false;
+  const msg = `BC edit not sent — Deposco is receiving and refused the update: ${diffs.join('; ')}`;
+  console.warn(`[push] ${po.number}: ⚠ ${msg}`);
+  await logEvent({ runId, worker: 'po', direction: 'bc->deposco', entityType: 'order', entityId: po.number, action: 'push', status: 'desync', side: 'deposco',
+    message: msg.slice(0, 500), detail: { diffs }, dedupeKey: dailyDedupe('po-edit-dropped', po.number, diffs.join('|')) });
+  return true;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
 // Pull: Deposco receipts → BC (delta-based, idempotent)
 // ────────────────────────────────────────────────────────────────────────────
 
-interface ReceiveLine {
-  lineNo: number; // BC "Line No." (the api page's `sequence`)
-  label: string;
-  quantity: number;
-}
+// What one bmiPurchaseReceipts POST receives (AL 2.26 PK Purch Receive Mgt): original lines,
+// overage units per original line, and added items as "itemNo|variantCode|locationCode:qty".
+interface ReceiveSpec { lines: string; overageLines: string; addedLines: string }
 
 interface BmiPurchaseReceiptRow {
   postedReceiptNo?: string;
   linesReceived?: number;
+  linesAdded?: number;
   alreadyPosted?: boolean;
 }
 
@@ -372,17 +391,20 @@ async function postReceiveOnly(
   bcCfg: BcConfig,
   companyId: string,
   po: BcPurchaseOrder,
-  lines: ReceiveLine[],
+  spec: ReceiveSpec,
   postingDate: string | null = null,
 ): Promise<void> {
   const receiptRef = `RCPT-${po.number}-${Date.now()}`;
-  const linesSpec = lines.map((l) => `${l.lineNo}:${l.quantity}`).join(',');
-  console.log(`[pull] ${po.number}: POST bmiPurchaseReceipts ref=${receiptRef} lines=${linesSpec}${postingDate ? ` postingDate=${postingDate}` : ''}`);
+  const extra = (spec.overageLines ? ` overageLines=${spec.overageLines}` : '') + (spec.addedLines ? ` addedLines=${spec.addedLines}` : '');
+  console.log(`[pull] ${po.number}: POST bmiPurchaseReceipts ref=${receiptRef} lines=${spec.lines || '(none)'}${extra}${postingDate ? ` postingDate=${postingDate}` : ''}`);
 
   const token = await getBcToken(bcCfg);
+  // Only send the 2.26 fields when used: an AL that predates them 400s on unknown properties.
   const post = (date: string | null) => authReq<BmiPurchaseReceiptRow>('post',
     `${bmiApiBase(bcCfg)}/companies(${companyId})/bmiPurchaseReceipts`, token, {
-      data: { orderNo: po.number, deposcoReceiptRef: receiptRef, lines: linesSpec, ...(date ? { postingDate: date } : {}) },
+      data: { orderNo: po.number, deposcoReceiptRef: receiptRef, lines: spec.lines,
+        ...(spec.overageLines ? { overageLines: spec.overageLines } : {}), ...(spec.addedLines ? { addedLines: spec.addedLines } : {}),
+        ...(date ? { postingDate: date } : {}) },
       timeout: 120_000,
     });
   let row: BmiPurchaseReceiptRow;
@@ -409,7 +431,7 @@ async function postReceiveOnly(
     console.log(`[pull] ${po.number}: ref ${receiptRef} was already posted as ${row.postedReceiptNo} — no-op`);
     return;
   }
-  console.log(`[pull] ${po.number}: ✓ posted receipt ${row.postedReceiptNo ?? '?'} (receive-only, ${row.linesReceived ?? lines.length} line(s), ref=${receiptRef})`);
+  console.log(`[pull] ${po.number}: ✓ posted receipt ${row.postedReceiptNo ?? '?'} (receive-only, ${row.linesReceived ?? '?'} line(s)${row.linesAdded ? `, ${row.linesAdded} line(s) added to the PO` : ''}, ref=${receiptRef})`);
 }
 
 async function pullReceiptsForPo(
@@ -419,10 +441,7 @@ async function pullReceiptsForPo(
   po: BcPurchaseOrder,
   runId: number | null = null,
 ): Promise<string | null> {
-  const base = bcApiBase(bcCfg);
-  let bcToken = await getBcToken(bcCfg);
-  const bcLines = await getLines(base, bcToken, companyId, po.id);
-  const bcLineBySequence = new Map(bcLines.map((l) => [l.sequence, l]));
+  const bcLines = await getBmiPurchaseOrderLines(bcCfg, companyId, po.number);
 
   const deposcoToken = await getDeposcoToken(deposcoCfg);
   const deposcoOrderId = await lookupDeposcoOrderId(deposcoCfg, deposcoToken, '/orders/purchaseOrders', { number: po.number });
@@ -441,74 +460,49 @@ async function pullReceiptsForPo(
     return depStatus;
   }
 
-  const deposcoQtyBySequence = new Map<number, { item: string; qty: number; rawLineNumbers: Set<string> }>();
-  let unparseable = 0;
-  for (const r of receipts) {
-    const ln = r.orderLine?.businessKey?.lineNumber ?? '';
-    const seqStr = ln.split('-').pop();
-    const seq = seqStr ? parseInt(seqStr, 10) : NaN;
-    if (!Number.isFinite(seq)) {
-      console.warn(`  ⚠ unparseable receipt lineNumber: "${ln}" — skipping`);
-      unparseable++;
-      continue;
-    }
-    const item = r.receivedItem?.businessKey?.number ?? '?';
-    const prev = deposcoQtyBySequence.get(seq);
-    const rawLineNumbers = prev?.rawLineNumbers ?? new Set<string>();
-    rawLineNumbers.add(ln);
-    deposcoQtyBySequence.set(seq, { item, qty: (prev?.qty ?? 0) + r.receivedPackQuantity, rawLineNumbers });
+  // Overage spec: the rep's line is never grown. Extra units → that line's overage line; an item
+  // not on the PO (or received against a line of another item) → an added-item line. Pure planner.
+  const plan: ReceiptPlan = planReceipt(bcLines, receipts.map((r) => ({
+    lineNumber: r.orderLine?.businessKey?.lineNumber ?? '', item: r.receivedItem?.businessKey?.number ?? '?', quantity: r.receivedPackQuantity })));
+  for (const l of plan.log) console.log(`  ${l}`);
+  const { inSync, bcAhead, noDeposco, unparseable } = plan.stats;
+  console.log(`  summary: lines=${plan.lines.length} overages=${plan.overages.length} added=${plan.added.length} in_sync=${inSync} bc_ahead=${bcAhead} no_deposco_yet=${noDeposco} unparseable=${unparseable}`);
+
+  for (const o of plan.overages) {
+    const omsg = `overage: line ${o.lineNo} item ${o.item} Deposco received ${o.deposco} vs ${o.ordered} ordered (+${o.deposco - o.ordered}) → Deposco Overage line`;
+    await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'post', status: 'ok', side: 'bc',
+      message: omsg, detail: { lineNo: o.lineNo, item: o.item, ordered: o.ordered, deposco: o.deposco, over: o.deposco - o.ordered }, dedupeKey: dailyDedupe('po-over', po.number, `${o.lineNo}:${o.deposco}`) });
   }
 
-  const bcSeqs = [...bcLineBySequence.keys()].sort((a, b) => a - b);
-  const depSeqs = [...deposcoQtyBySequence.keys()].sort((a, b) => a - b);
-  console.log(`  bc_sequences=[${bcSeqs.join(',')}]`);
-  console.log(`  deposco_mapped_sequences=[${depSeqs.join(',') || '(none)'}]`);
-
-  // Per-line plan: union of (Deposco receipts) and (BC lines).
-  const allSequences = new Set<number>([...depSeqs, ...bcSeqs]);
-  const toReceive: ReceiveLine[] = [];
-  let inSync = 0, bcAhead = 0, noDeposco = 0, orphan = 0;
-  for (const seq of [...allSequences].sort((a, b) => a - b)) {
-    const dep = deposcoQtyBySequence.get(seq);
-    const bcLine = bcLineBySequence.get(seq);
-    const depQty = dep?.qty ?? 0;
-    const bcQty = bcLine?.receivedQuantity ?? 0;
-    const item = dep?.item ?? bcLine?.lineObjectNumber ?? '?';
-    if (!bcLine) {
-      console.log(`  seq=${seq} item=${item} deposco=${depQty} bc=- ⚠ ORPHAN Deposco receipt (no matching BC line). Raw lineNumbers: ${[...(dep?.rawLineNumbers ?? [])].join(', ')}`);
-      orphan++;
+  // Added items: Deposco item number == BC WebshopVariantCode. An item BC does not have cannot be
+  // added (spec: fails for that item, PO status shows it, ticket as today); the rest still posts.
+  const bcToken = await getBcToken(bcCfg);
+  const location = bcLines.find((l) => l.type === 'Item' && WMS_LOCATIONS.has((l.locationCode ?? '').toUpperCase()))?.locationCode ?? [...WMS_LOCATIONS][0];
+  const addedSpecs: string[] = [];
+  const unknown: string[] = [];
+  for (const a of plan.added) {
+    const ref = a.existing ? { itemNo: a.existing.itemNo, variantCode: a.existing.variantCode } : await resolveByWebshopCode(bcCfg, bcToken, a.item);
+    if (!ref) {
+      unknown.push(a.item);
+      const umsg = `added item ${a.item} (${a.quantity} received in Deposco; ${a.why}) is not an item variant in BC — cannot add it to the PO`;
+      console.warn(`  ⚠ ${umsg}`);
+      await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'post', status: 'fail', side: 'bc',
+        message: umsg, detail: { item: a.item, quantity: a.quantity, why: a.why }, dedupeKey: dailyDedupe('po-added-unknown', po.number, a.item) });
       continue;
     }
-    if (!dep) {
-      console.log(`  seq=${seq} item=${item} deposco=0 bc=${bcQty} — no Deposco receipts on this line`);
-      noDeposco++;
-      continue;
-    }
-    const delta = depQty - bcQty;
-    const flag = delta > 0 ? '→ POST' : delta === 0 ? '✓ in sync' : 'BC ahead, SKIP';
-    console.log(`  seq=${seq} item=${item} deposco=${depQty} bc=${bcQty} delta=${delta} ${flag}`);
-    if (delta > 0) {
-      toReceive.push({ lineNo: seq, label: `seq${seq}/${bcLine.lineObjectNumber}`, quantity: delta });
-      // Over-receipt: Deposco took more than BC ordered. BC accepts it only with an Over-Receipt
-      // Code on the line (else "You cannot receive more than N units" and the whole receipt fails);
-      // either way purchasing needs to see it, because the PO quantity will no longer match the vendor.
-      const over = depQty - bcLine.quantity;
-      if (over > 0) {
-        const omsg = `overage: seq ${seq} item ${item} Deposco received ${depQty} vs ${bcLine.quantity} ordered (+${over})`;
-        console.warn(`  ⚠ ${omsg}`);
-        await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'post', status: 'desync', side: 'bc',
-          message: omsg, detail: { seq, item, ordered: bcLine.quantity, bcReceived: bcQty, deposco: depQty, over }, dedupeKey: dailyDedupe('po-over', po.number, `${seq}:${depQty}`) });
-      }
-    } else if (delta === 0) {
-      inSync++;
-    } else {
-      bcAhead++;
-    }
+    addedSpecs.push(`${ref.itemNo}|${ref.variantCode}|${location}:${a.quantity}`);
+    await logEvent({ runId, worker: 'po', direction: 'deposco->bc', entityType: 'order', entityId: po.number, action: 'post', status: 'ok', side: 'bc',
+      message: `added item: ${a.item} (${ref.itemNo}/${ref.variantCode}) ${a.quantity} received in Deposco, not on the PO (${a.why}) → Deposco Added Item line`,
+      detail: { item: a.item, ...ref, quantity: a.quantity, why: a.why }, dedupeKey: dailyDedupe('po-added', po.number, `${a.item}:${a.quantity}`) });
   }
+  const unknownStatus = unknown.length ? `Receipt error: item ${unknown[0]} not in BC` : null;
 
-  console.log(`  summary: to_post=${toReceive.length} in_sync=${inSync} bc_ahead=${bcAhead} no_deposco_yet=${noDeposco} orphan=${orphan} unparseable=${unparseable}`);
-
-  if (toReceive.length === 0) {
+  const spec: ReceiveSpec = {
+    lines: plan.lines.map((l) => `${l.lineNo}:${l.quantity}`).join(','),
+    overageLines: plan.overages.map((o) => `${o.lineNo}:${o.quantity}`).join(','),
+    addedLines: addedSpecs.join(','),
+  };
+  if (!spec.lines && !spec.overageLines && !spec.addedLines) {
     const parts: string[] = [];
     if (receipts.length === 0) {
       parts.push('Deposco has no receipt events for this PO yet');
@@ -516,23 +510,22 @@ async function pullReceiptsForPo(
       if (inSync > 0) parts.push(`${inSync} line(s) already in sync`);
       if (bcAhead > 0) parts.push(`${bcAhead} line(s) BC-ahead (would need Deposco void to resolve)`);
       if (noDeposco > 0) parts.push(`${noDeposco} BC line(s) have no Deposco receipts yet`);
-      if (orphan > 0) parts.push(`⚠ ${orphan} ORPHAN Deposco receipt(s) — line(s) in Deposco that no longer exist in BC (likely renumbered/deleted in BC after receipt posted). Inventory mismatch.`);
+      if (unknown.length > 0) parts.push(`${unknown.length} received item(s) not in BC: ${unknown.join(', ')}`);
       if (unparseable > 0) parts.push(`${unparseable} unparseable receipt lineNumber(s)`);
     }
     console.log(`[pull] ${po.number}: nothing to post — ${parts.join('; ') || 'no actionable state'}`);
-    bcToken; // silence unused
-    return depStatus;
+    return unknownStatus ?? depStatus;
   }
-  const total = toReceive.reduce((s, l) => s + l.quantity, 0);
+  const total = plan.lines.reduce((s, l) => s + l.quantity, 0) + plan.overages.reduce((s, l) => s + l.quantity, 0) + plan.added.filter((a) => !unknown.includes(a.item)).reduce((s, l) => s + l.quantity, 0);
   // Posting date = the newest Deposco receipt date among the lines being posted (one BC receipt
   // covers this whole delta, so it can only carry one date; newest is the honest choice when a
   // delta spans two warehouse days).
   const postingDate = RECEIPT_POSTING_DATE === 'today' ? todayLocal()
-    : RECEIPT_POSTING_DATE === 'received' ? latestReceiptDate(receipts, new Set(toReceive.map((l) => l.lineNo)))
+    : RECEIPT_POSTING_DATE === 'received' ? latestReceiptDate(receipts, plan.receiptSeqs)
     : null;
-  console.log(`[pull] ${po.number}: posting ${total} units across ${toReceive.length} line(s)${postingDate ? ` on ${postingDate} (${RECEIPT_POSTING_DATE})` : ''}`);
-  await postReceiveOnly(bcCfg, companyId, po, toReceive, postingDate);
-  return depStatus;
+  console.log(`[pull] ${po.number}: posting ${total} units (${plan.lines.length} line(s), ${plan.overages.length} overage, ${addedSpecs.length} added)${postingDate ? ` on ${postingDate} (${RECEIPT_POSTING_DATE})` : ''}`);
+  await postReceiveOnly(bcCfg, companyId, po, spec, postingDate);
+  return unknownStatus ?? depStatus;
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -558,8 +551,9 @@ async function tick(bcCfg: BcConfig, deposcoCfg: DeposcoConfig): Promise<void> {
 
   for (const po of pos) {
     processed++;
+    let dropped = false;
     try {
-      await pushPo(bcCfg, deposcoCfg, companyId, po);
+      dropped = await pushPo(bcCfg, deposcoCfg, companyId, po, runId);
       await logEvent({ runId, worker: 'po', direction: 'bc->deposco', entityType: 'order', entityId: po.number, action: 'push', status: 'ok', message: 'pushed/upserted to Deposco', dedupeKey: dailyDedupe('po', po.number, 'ok') });
     } catch (err) {
       const e = err as AxiosError;
@@ -576,7 +570,7 @@ async function tick(bcCfg: BcConfig, deposcoCfg: DeposcoConfig): Promise<void> {
       const fresh = await getPoByNumber(base, await getBcToken(bcCfg), companyId, po.number);
       if (fresh) {
         const status = await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, fresh, runId);
-        if (status) await stampPoStatus(bcCfg, companyId, fresh, status);
+        if (status) await stampPoStatus(bcCfg, companyId, fresh, dropped ? `${status} (BC edit not sent)` : status);
       }
     } catch (err) {
       const e = err as AxiosError;
@@ -609,10 +603,10 @@ async function main(): Promise<void> {
     const po = await getPoByNumber(base, token, companyId, orderArg);
     if (!po) { console.error(`[sync] ${orderArg}: not found in BC purchaseOrders`); process.exit(1); }
     console.log(`[po] ${orderArg}: ${postOnly ? '' : 'push'}${!pushOnly && !postOnly ? '+' : ''}${pushOnly ? '' : 'receive'}`);
-    if (!postOnly) await pushPo(bcCfg, deposcoCfg, companyId, po);
+    const dropped = postOnly ? false : await pushPo(bcCfg, deposcoCfg, companyId, po);
     if (!pushOnly) {
       const status = await pullReceiptsForPo(bcCfg, deposcoCfg, companyId, po);
-      if (status) await stampPoStatus(bcCfg, companyId, po, status);
+      if (status) await stampPoStatus(bcCfg, companyId, po, dropped ? `${status} (BC edit not sent)` : status);
     }
     return;
   }

@@ -36,6 +36,18 @@ plus the inventory-adjustment write path (item-journal post).
 Deposco received date; `PK Purch Receive Mgt` validates it onto the header with dialogs hidden), and
 `bmiSalesReturnOrders` gained `Microsoft.NAV.postReceiptOn { postingDate }` next to `postReceipt`.
 
+**2.25:** `bmiSalesOrders` gained `Microsoft.NAV.postShipmentOn { postingDate }` — the order's Posting Date
+(only that date) is set to the Deposco ship date before the ship-only post (Stephanie, 2026-11-20).
+
+**2.26 (PO overage spec, agreed 2026-11-18):** `PKPurchLineExt` (60242) / `PKPurchRcptLineExt` (60243)
+add `PK Deposco Overage`, `PK Deposco Added Item`, `PK Overage Of Line No.` on purchase lines and
+(same field numbers, copied by TransferFields) posted receipt lines; `PK Deposco Overage Qty` /
+`PK Deposco Added Qty` FlowFields on the PO header, card and list; columns on the PO subform,
+Purchase Lines, Get Receipt Lines and the posted receipt subform (60242–60245). `bmiPurchaseReceipts`
+accepts `overageLines` ("origLineNo:qty") and `addedLines` ("itemNo|variantCode|locationCode:qty"):
+`PK Purch Receive Mgt` grows or creates the flagged line and receives it in the same Purch.-Post run.
+The rep's line is never grown. `bmiPurchaseOrderLines` exposes the three flags.
+
 ## Build (headless, macOS)
 
 Symbols live in `.alpackages/` (gitignored — pull them from BC once, then reuse):

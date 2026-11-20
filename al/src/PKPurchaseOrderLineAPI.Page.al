@@ -41,6 +41,11 @@ page 60201 "PK Purchase Order Line API"
                 field(directUnitCost; Rec."Direct Unit Cost") { }
                 field(unitCostLcy; Rec."Unit Cost (LCY)") { }
                 field(expectedReceiptDate; Rec."Expected Receipt Date") { }
+                // 2.26: lines the pollinator itself added (PKPurchLineExt). The push skips them so
+                // Deposco never sees a phantom expected line; the pull receives against them.
+                field(deposcoOverage; Rec."PK Deposco Overage") { }
+                field(deposcoAddedItem; Rec."PK Deposco Added Item") { }
+                field(overageOfLineNo; Rec."PK Overage Of Line No.") { }
             }
         }
     }

@@ -4,6 +4,13 @@
 // API's receiveAndInvoice action forced the pull worker to park a fake RCPT-… ref in that
 // field, and the fake ref leaked into real AP invoices. The ref now goes to the dedicated
 // "PK Deposco Receipt Ref" instead (order header → TransferFields → posted receipt header).
+//
+// 2.26 overage spec (agreed 2026-11-18): Deposco may receive more than a line was ordered for, or
+// an item that is not on the order. The rep's line is never grown. Extra units go on ONE overage
+// line per original line (flag "PK Deposco Overage", "PK Overage Of Line No." = the original);
+// an item not on the order goes on ONE line per item+variant (flag "PK Deposco Added Item").
+// Those lines are created or grown here and received in the same Purch.-Post run, so a failure
+// anywhere rolls the whole receipt back — no half-added lines.
 codeunit 60227 "PK Purch Receive Mgt"
 {
     // Elevated writes so the limited S2S API user needs no direct rights on the documents;
@@ -11,7 +18,7 @@ codeunit 60227 "PK Purch Receive Mgt"
     // receiveAndInvoice path did.
     Permissions = tabledata "PK Purch Receipt" = RIMD,
                   tabledata "Purchase Header" = RM,
-                  tabledata "Purchase Line" = RM,
+                  tabledata "Purchase Line" = RIM,
                   tabledata "Purch. Rcpt. Header" = R;
 
     procedure Post(var Req: Record "PK Purch Receipt")
@@ -21,10 +28,12 @@ codeunit 60227 "PK Purch Receive Mgt"
         PurchPost: Codeunit "Purch.-Post";
         QtyByLineNo: Dictionary of [Integer, Decimal];
         Matched: Integer;
+        Extra: Integer;
     begin
         Req.TestField("Order No.");
         Req.TestField("Deposco Receipt Ref");
-        Req.TestField(Lines);
+        if (Req.Lines = '') and (Req."Overage Lines" = '') and (Req."Added Lines" = '') then
+            Error('Nothing to receive on %1: lines, overageLines and addedLines are all empty.', Req."Order No.");
 
         // Idempotent on the ref: a worker retry after a timeout/socket error must not
         // double-receive. The stamped posted receipt IS the proof of the first attempt.
@@ -72,7 +81,11 @@ codeunit 60227 "PK Purch Receive Mgt"
         if Matched <> QtyByLineNo.Count() then
             Error('%1 of %2 requested line(s) do not exist on purchase order %3.',
               QtyByLineNo.Count() - Matched, QtyByLineNo.Count(), Req."Order No.");
-        if Matched = 0 then
+
+        // Overage + added-item lines: created or grown AFTER the zeroing pass above, so their
+        // "Qty. to Receive" is exactly this posting's units.
+        Extra := ReceiveOverages(Req) + ReceiveAdded(Req);
+        if Matched + Extra = 0 then
             Error('No lines to receive on purchase order %1.', Req."Order No.");
 
         // Receive-only. Purch.-Post releases an Open order itself; errors propagate to the
@@ -82,7 +95,148 @@ codeunit 60227 "PK Purch Receive Mgt"
         PurchPost.Run(PurchHeader);
 
         FindPostedByRef(Req);
-        Req."Lines Received" := Matched;
+        Req."Lines Received" := Matched + Extra;
+    end;
+
+    // "origLineNo:qty" → grow/create the overage line of origLineNo; returns lines touched.
+    local procedure ReceiveOverages(var Req: Record "PK Purch Receipt"): Integer
+    var
+        Orig: Record "Purchase Line";
+        Over: Record "Purchase Line";
+        QtyByLineNo: Dictionary of [Integer, Decimal];
+        LineNo: Integer;
+        Qty: Decimal;
+        Touched: Integer;
+    begin
+        ParseLines(Req."Overage Lines", QtyByLineNo);
+        foreach LineNo in QtyByLineNo.Keys() do begin
+            Qty := QtyByLineNo.Get(LineNo);
+            if not Orig.Get(Orig."Document Type"::Order, Req."Order No.", LineNo) then
+                Error('Overage line %1 does not exist on purchase order %2.', LineNo, Req."Order No.");
+            if Orig."PK Deposco Overage" or Orig."PK Deposco Added Item" then
+                Error('Line %1 on %2 is itself a sync-added line; overage must point at the rep''s line.', LineNo, Req."Order No.");
+
+            Over.SetRange("Document Type", Over."Document Type"::Order);
+            Over.SetRange("Document No.", Req."Order No.");
+            Over.SetRange("PK Deposco Overage", true);
+            Over.SetRange("PK Overage Of Line No.", LineNo);
+            if Over.FindFirst() then
+                Grow(Over, Qty)
+            else begin
+                NewLineFrom(Orig, Over, Qty);
+                Over."PK Deposco Overage" := true;
+                Over."PK Overage Of Line No." := LineNo;
+                Over.Modify(true);
+                Req."Lines Added" += 1;
+            end;
+            Touched += 1;
+        end;
+        exit(Touched);
+    end;
+
+    // "itemNo|variantCode|locationCode:qty" → grow/create the added-item line; returns lines touched.
+    local procedure ReceiveAdded(var Req: Record "PK Purch Receipt"): Integer
+    var
+        PurchHeader: Record "Purchase Header";
+        Added: Record "Purchase Line";
+        Pair: Text;
+        Parts: List of [Text];
+        ItemKey: List of [Text];
+        Qty: Decimal;
+        Touched: Integer;
+    begin
+        if Req."Added Lines" = '' then
+            exit(0);
+        PurchHeader.Get(PurchHeader."Document Type"::Order, Req."Order No.");
+        foreach Pair in Req."Added Lines".Split(',') do begin
+            Parts := Pair.Split(':');
+            if Parts.Count() <> 2 then
+                Error('Bad added-line spec "%1" — expected "itemNo|variantCode|locationCode:qty".', Pair);
+            ItemKey := Parts.Get(1).Split('|');
+            if ItemKey.Count() <> 3 then
+                Error('Bad added-line spec "%1" — expected "itemNo|variantCode|locationCode:qty".', Pair);
+            Evaluate(Qty, Parts.Get(2));
+            if Qty <= 0 then
+                Error('Quantity must be positive in "%1".', Pair);
+
+            Added.SetRange("Document Type", Added."Document Type"::Order);
+            Added.SetRange("Document No.", Req."Order No.");
+            Added.SetRange("PK Deposco Added Item", true);
+            Added.SetRange(Type, Added.Type::Item);
+            Added.SetRange("No.", CopyStr(ItemKey.Get(1), 1, MaxStrLen(Added."No.")));
+            Added.SetRange("Variant Code", CopyStr(ItemKey.Get(2), 1, MaxStrLen(Added."Variant Code")));
+            if Added.FindFirst() then
+                Grow(Added, Qty)
+            else begin
+                InitLine(PurchHeader, Added);
+                Added.Validate(Type, Added.Type::Item);
+                Added.Validate("No.", CopyStr(ItemKey.Get(1), 1, MaxStrLen(Added."No.")));
+                Added.Validate("Variant Code", CopyStr(ItemKey.Get(2), 1, MaxStrLen(Added."Variant Code")));
+                Added.Validate("Location Code", CopyStr(ItemKey.Get(3), 1, MaxStrLen(Added."Location Code")));
+                Added.Validate(Quantity, Qty);
+                Added.Validate("Qty. to Receive", Qty);
+                Added.Validate("Qty. to Invoice", 0);
+                Added."PK Deposco Added Item" := true;
+                Added.Modify(true);
+                Req."Lines Added" += 1;
+            end;
+            Touched += 1;
+        end;
+        exit(Touched);
+    end;
+
+    // Grow a sync-owned line by Qty and receive exactly those units this posting. Quantity is
+    // validated so Outstanding/Amount recalc as the UI would; the status check is suspended
+    // because the order is Released and only the pollinator's own line is changing.
+    local procedure Grow(var Line: Record "Purchase Line"; Qty: Decimal)
+    begin
+        Line.SuspendStatusCheck(true);
+        Line.Validate(Quantity, Line.Quantity + Qty);
+        Line.Validate("Qty. to Receive", Qty);
+        Line.Validate("Qty. to Invoice", 0);
+        Line.Modify(true);
+    end;
+
+    // New line next to Orig: same item, variant, location, UoM, unit cost, discount, dates and
+    // dimensions. Description comes from the item like any other line — the flag is the marker.
+    local procedure NewLineFrom(var Orig: Record "Purchase Line"; var Line: Record "Purchase Line"; Qty: Decimal)
+    var
+        PurchHeader: Record "Purchase Header";
+    begin
+        PurchHeader.Get(Orig."Document Type", Orig."Document No.");
+        InitLine(PurchHeader, Line);
+        Line.Validate(Type, Orig.Type);
+        Line.Validate("No.", Orig."No.");
+        Line.Validate("Variant Code", Orig."Variant Code");
+        Line.Validate("Location Code", Orig."Location Code");
+        Line.Validate("Unit of Measure Code", Orig."Unit of Measure Code");
+        Line.Validate(Quantity, Qty);
+        Line.Validate("Direct Unit Cost", Orig."Direct Unit Cost");
+        Line.Validate("Line Discount %", Orig."Line Discount %");
+        Line.Validate("Expected Receipt Date", Orig."Expected Receipt Date");
+        Line.Validate("Dimension Set ID", Orig."Dimension Set ID"); // also refreshes the global dims
+        Line.Validate("Qty. to Receive", Qty);
+        Line.Validate("Qty. to Invoice", 0);
+        Line.Modify(true);
+    end;
+
+    local procedure InitLine(var PurchHeader: Record "Purchase Header"; var Line: Record "Purchase Line")
+    var
+        Last: Record "Purchase Line";
+        NextNo: Integer;
+    begin
+        Last.SetRange("Document Type", PurchHeader."Document Type");
+        Last.SetRange("Document No.", PurchHeader."No.");
+        if Last.FindLast() then
+            NextNo := Last."Line No." + 10000
+        else
+            NextNo := 10000;
+        Line.Init();
+        Line."Document Type" := PurchHeader."Document Type";
+        Line."Document No." := PurchHeader."No.";
+        Line."Line No." := NextNo;
+        Line.SuspendStatusCheck(true);
+        Line.Insert(true);
     end;
 
     local procedure FindPostedByRef(var Req: Record "PK Purch Receipt"): Boolean
@@ -104,6 +258,8 @@ codeunit 60227 "PK Purch Receive Mgt"
         LineNo: Integer;
         Qty: Decimal;
     begin
+        if LinesText = '' then
+            exit;
         foreach Pair in LinesText.Split(',') do begin
             Parts := Pair.Split(':');
             if Parts.Count() <> 2 then

@@ -18,6 +18,18 @@ pageextension 60241 "PK Purchase Order List Ext" extends "Purchase Order List"
                 Editable = false;
                 ToolTip = 'When the Deposco status was last updated by the sync.';
             }
+            field("PK Deposco Overage Qty"; Rec."PK Deposco Overage Qty")
+            {
+                ApplicationArea = All;
+                Editable = false;
+                ToolTip = 'Units on lines the Deposco sync added for extra quantity of an item already on this order.';
+            }
+            field("PK Deposco Added Qty"; Rec."PK Deposco Added Qty")
+            {
+                ApplicationArea = All;
+                Editable = false;
+                ToolTip = 'Units on lines the Deposco sync added for items that were not on this order.';
+            }
         }
     }
 }
