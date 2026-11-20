@@ -39,7 +39,7 @@ import { getBcToken } from '../auth.js';
 import { getDeposcoToken, type DeposcoConfig } from '../deposco.js';
 import { loadBcConfig, loadDeposcoConfig, type SyncBcConfig } from '../sync/config.js';
 import { bcApiBase, bcOdataBase, bmiApiBase, odataStr, bcGet, bcGetAll, pick, numOf, getCompanyId, authReq, mapWithConcurrency, type BcRow } from '../sync/bc-client.js';
-import { postDeposcoOrder, lookupDeposcoOrderId, fetchShippedFromFulfillment, fetchTrackingForSalesOrder, auditPushedCustomerOrder, fetchOutboundShipments, resolveCustomerOrderNumbers, fetchAllCustomerOrderNumbers, ensureItemsExist, type DeposcoTracking } from '../sync/orders.js';
+import { postDeposcoOrder, lookupDeposcoOrderId, fetchShippedFromFulfillment, fetchTrackingForSalesOrder, auditPushedCustomerOrder, fetchOutboundShipments, resolveCustomerOrderNumbers, fetchAllCustomerOrderNumbers, ensureItemsExist, deposcoLocalDate, type DeposcoTracking } from '../sync/orders.js';
 import { startRun, finishRun, logEvent, closeDb, dailyDedupe, readCursor, writeCursor, chronicFailures, lastAttempts, chronicDue } from '../sync/db-log.js';
 import { salespersonName } from '../sync/salespersons.js';
 
@@ -67,6 +67,12 @@ const TRACKING_ENABLED = (process.env.SO_TRACKING_ENABLED ?? 'true').toLowerCase
 // workers already learned this (TO_POST_TIMEOUT_MS / RO_POST_TIMEOUT_MS); `co` was left on the
 // default and every timeout cost a whole tick AND pinned the shipment cursor. Same value here.
 const POST_TIMEOUT_MS = parseInt(process.env.CO_POST_TIMEOUT_MS ?? '180000', 10);
+// Shipment posting date: 'shipped' (default) = the day Deposco shipped, written onto the order's
+// Posting Date before the ship-only post (AL >= 2.25, bmiSalesOrders/postShipmentOn), so the
+// posted shipment AND the invoice finance raises afterwards carry the ship date. Finance asked
+// for this on 2026-11-20 (THDMET invoicing to Home Depot); only Posting Date is touched.
+// 'header' = pre-2.25 behaviour, whatever date is on the order.
+const SHIP_POSTING_DATE = (process.env.CO_SHIP_POSTING_DATE ?? 'shipped').toLowerCase();
 const BU = process.env.DEPOSCO_COMPANY || 'HIVE';
 // Deposco orderSource. For customer orders this carries the BC sales order's ProgramID
 // (THDMET / DI / WBB / CORP / …) so Deposco can see which programme an order belongs to.
@@ -643,7 +649,7 @@ async function patchSalesLine(base: string, token: string, companyId: string, li
 // Posting is one transaction, so the shipment rolled back with it — DISO211236 re-failed every
 // tick for a day. Ship-only cannot reach that path: a G/L Account line only touches the ledger
 // when INVOICED. Qty. to Invoice is now left alone entirely; BC re-derives it after posting.
-async function postShipmentOnly(cfg: BcConfig, token: string, companyId: string, soNumber: string): Promise<void> {
+async function postShipmentOnly(cfg: BcConfig, token: string, companyId: string, soNumber: string, postingDate: string | null = null): Promise<void> {
   const bmi = `${bmiApiBase(cfg)}/companies(${companyId})`;
   // Resolve the SystemId off our own page rather than assuming salesOrders.id is the same GUID.
   const row = (await authReq<{ value: Array<{ systemId: string }> }>('get',
@@ -653,8 +659,44 @@ async function postShipmentOnly(cfg: BcConfig, token: string, companyId: string,
   // it again would double-ship. Safe to let go — the next pass recomputes delta = deposcoQty −
   // bcShippedQty, so a post that landed shows as delta 0 and one that didn't is retried from
   // scratch. The loop is self-correcting; a blind retry is not. (Mirrors sync-to.ts.)
-  await authReq('post', `${bmi}/bmiSalesOrders(${row.systemId})/Microsoft.NAV.postShipment`, token,
-    { data: {}, timeout: POST_TIMEOUT_MS });
+  const post = (action: string, data: Record<string, unknown>) =>
+    authReq('post', `${bmi}/bmiSalesOrders(${row.systemId})/Microsoft.NAV.${action}`, token, { data, timeout: POST_TIMEOUT_MS });
+  if (!postingDate) { await post('postShipment', {}); return; }
+  try {
+    await post('postShipmentOn', { postingDate });
+  } catch (err) {
+    // Same fallback shape as the RO worker: a closed-period rejection or an extension without the
+    // action yet re-posts on the header date, visibly. Both fail BEFORE anything posts, so the
+    // plain retry cannot double-ship.
+    const body = JSON.stringify((err as AxiosError).response?.data ?? (err as Error).message);
+    const closedPeriod = /allowed posting dates|not within your range/i.test(body);
+    const noAction = /postShipmentOn/i.test(body) && /not found|does not exist|Unknown|could not find/i.test(body);
+    if (!(closedPeriod || noAction)) throw err;
+    const why = closedPeriod ? `posting date ${postingDate} is outside BC's allowed posting range` : 'BC extension has no postShipmentOn yet (AL < 2.25)';
+    console.warn(`[pull] ${soNumber}: ⚠ ${why} — re-posting with the order header's Posting Date`);
+    await logEvent({ worker: 'co', direction: 'deposco->bc', entityType: 'order', entityId: soNumber, action: 'pull', status: 'desync', side: 'bc',
+      message: `shipment posted WITHOUT the Deposco ship date (${postingDate}): ${why}`, detail: body.slice(0, 2000), dedupeKey: dailyDedupe('co-postdate', soNumber, why) });
+    await post('postShipment', {});
+  }
+}
+
+// The day Deposco shipped the units being posted now: the latest actualShipDate across the
+// order's outbound shipments that carry units on the lines in `lineNos`. Untracked parcels count
+// (shuttle / "Ship Outside System" still shipped). Null when Deposco has no dated shipment yet,
+// in which case the post falls back to the header date rather than guessing.
+async function latestDeposcoShipDate(deposcoCfg: DeposcoConfig, customerOrderId: number, lineNos: Set<number>): Promise<string | null> {
+  const dToken = await getDeposcoToken(deposcoCfg);
+  const co = await authReq<{ customerOrder?: { fulfillmentOrders?: Array<{ id: number }> } }>(
+    'get', `${deposcoCfg.apiBase}/orders/customerOrders/${customerOrderId}`, dToken);
+  let best: string | null = null;
+  for (const fo of co.customerOrder?.fulfillmentOrders ?? []) {
+    for (const s of await fetchTrackingForSalesOrder(deposcoCfg, dToken, fo.id, { includeUntracked: true })) {
+      if (!s.lines.some((l) => lineNos.has(l.bcLineNo) && l.quantity > 0)) continue;
+      const d = deposcoLocalDate(s.actualShipDate);
+      if (d && (!best || d > best)) best = d;
+    }
+  }
+  return best;
 }
 
 // BC error text that means "this shipment doesn't match the exact Reservation Entry BC has on
@@ -730,7 +772,7 @@ async function shipmentNosForOrder(cfg: BcConfig, token: string, companyId: stri
 // the ref belongs in a field of OUR OWN — a tableextension on Sales Header, the way the tracking
 // fields live on our Sales Shipment Header extension — never in the customer's PO field.
 
-interface ShipLine { lineId: string; label: string; quantity: number }
+interface ShipLine { lineId: string; lineNo: number; label: string; quantity: number }
 
 /**
  * Why this reports an outcome instead of returning void.
@@ -808,7 +850,7 @@ async function pullShipmentsForSo(bcCfg: BcConfig, deposcoCfg: DeposcoConfig, so
     const delta = depQty - bcQty;
     const flag = delta > 0 ? '→ SHIP' : delta === 0 ? '✓ in sync' : 'BC ahead, SKIP';
     console.log(`  line=${ln} item=${item} deposco=${depQty} bc=${bcQty} delta=${delta} ${flag}`);
-    if (delta > 0) toShip.push({ lineId: bcLine.id, label: `line${ln}/${bcLine.lineObjectNumber}`, quantity: delta });
+    if (delta > 0) toShip.push({ lineId: bcLine.id, lineNo: ln, label: `line${ln}/${bcLine.lineObjectNumber}`, quantity: delta });
     else if (delta === 0) inSync++;
     else bcAhead++;
   }
@@ -859,10 +901,17 @@ async function pullShipmentsForSo(bcCfg: BcConfig, deposcoCfg: DeposcoConfig, so
   bcToken = await getBcToken(bcCfg);
   const shipmentsBefore = await shipmentNosForOrder(bcCfg, bcToken, companyId, soNumber);
 
-  console.log(`[pull] ${soNumber}: POST bmiSalesOrders/postShipment (ship-only)...`);
+  let postingDate: string | null = null;
+  if (SHIP_POSTING_DATE === 'shipped') {
+    try {
+      postingDate = await latestDeposcoShipDate(deposcoCfg, orderId, new Set(toShip.map((l) => l.lineNo)));
+      if (!postingDate) console.warn(`[pull] ${soNumber}: Deposco has no dated shipment for these lines yet — posting on the header date`);
+    } catch (e) { console.warn(`[pull] ${soNumber}: could not read Deposco ship dates (${(e as Error).message}) — posting on the header date`); }
+  }
+  console.log(`[pull] ${soNumber}: POST bmiSalesOrders/${postingDate ? 'postShipmentOn' : 'postShipment'} (ship-only${postingDate ? `, Posting Date ${postingDate} = Deposco ship date` : ''})...`);
   bcToken = await getBcToken(bcCfg);
   try {
-    await postShipmentOnly(bcCfg, bcToken, companyId, soNumber);
+    await postShipmentOnly(bcCfg, bcToken, companyId, soNumber, postingDate);
   } catch (err) {
     // A thrown post does NOT mean nothing was posted. BC commits the shipment inside Sales-Post
     // and can then fail on the way out — observed three times live, where the shipment (SLSS846339,
@@ -888,7 +937,7 @@ async function pullShipmentsForSo(bcCfg: BcConfig, deposcoCfg: DeposcoConfig, so
         bcToken = await getBcToken(bcCfg);
         await cancelReservationsForOrder(bcCfg, bcToken, companyId, soNumber);
         bcToken = await getBcToken(bcCfg);
-        await postShipmentOnly(bcCfg, bcToken, companyId, soNumber);
+        await postShipmentOnly(bcCfg, bcToken, companyId, soNumber, postingDate);
         const rmsg = `posted after cancelling a stale/mismatched reservation: ${(err as Error).message.slice(0, 200)}`;
         console.warn(`[pull] ${soNumber}: ⚠ ${rmsg}`);
         await logEvent({ runId, worker: 'co', direction: 'deposco->bc', entityType: 'order', entityId: soNumber,

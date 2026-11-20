@@ -37,6 +37,20 @@ codeunit 60223 "PK Sales Ship Mgt"
     /// Throws on any posting error so the middleware sees BC's own message.
     /// </summary>
     procedure PostShipOnly(var SalesHeader: Record "Sales Header"): Code[20]
+    begin
+        exit(PostShipOnlyOn(SalesHeader, 0D));
+    end;
+
+    /// <summary>
+    /// Same as PostShipOnly, but the order's Posting Date is first set to PostingDate (the day
+    /// Deposco shipped), so the posted shipment carries that date AND the order keeps it for the
+    /// invoice finance raises afterwards. 0D = header date, unchanged.
+    ///
+    /// Finance rule (Stephanie Sauro, 2026-11-20, THDMET invoicing): Posting Date is the ONLY date
+    /// touched. Assigned directly, not Validate()d — Validate("Posting Date") also rewrites
+    /// VAT Reporting Date, and Document Date when "Link Doc. Date To Posting Date" is on.
+    /// </summary>
+    procedure PostShipOnlyOn(var SalesHeader: Record "Sales Header"; PostingDate: Date): Code[20]
     var
         SalesPost: Codeunit "Sales-Post";
         SalesShptHeader: Record "Sales Shipment Header";
@@ -46,6 +60,11 @@ codeunit 60223 "PK Sales Ship Mgt"
 
         if not HasQtyToShip(SalesHeader) then
             Error('Sales order %1 has no line with a Qty. to Ship — nothing to post.', SalesHeader."No.");
+
+        if (PostingDate <> 0D) and (PostingDate <> SalesHeader."Posting Date") then begin
+            SalesHeader."Posting Date" := PostingDate;
+            SalesHeader.Modify(false);
+        end;
 
         SalesHeader.Ship := true;
         SalesHeader.Invoice := false;   // <- the whole point of this codeunit

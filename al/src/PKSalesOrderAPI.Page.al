@@ -49,6 +49,22 @@ page 60209 "PK Sales Order API"
     // onto External Document No. (which clobbered the customer's PO number every attempt).
     [ServiceEnabled]
     procedure postShipment(var ActionContext: WebServiceActionContext)
+    begin
+        PostOn(ActionContext, 0D);
+    end;
+
+    // Same, with the order's Posting Date set to `postingDate` (the day Deposco shipped) before
+    // posting — see "PK Sales Ship Mgt".PostShipOnlyOn. Separate action so existing callers of
+    // postShipment keep their empty body (same shape as bmiSalesReturnOrders/postReceiptOn).
+    //
+    //   POST .../bmiSalesOrders({systemId})/Microsoft.NAV.postShipmentOn  { "postingDate": "2026-11-20" }
+    [ServiceEnabled]
+    procedure postShipmentOn(var ActionContext: WebServiceActionContext; postingDate: Date)
+    begin
+        PostOn(ActionContext, postingDate);
+    end;
+
+    local procedure PostOn(var ActionContext: WebServiceActionContext; PostingDate: Date)
     var
         Mgt: Codeunit "PK Sales Ship Mgt";
         SalesHeader: Record "Sales Header";
@@ -56,7 +72,7 @@ page 60209 "PK Sales Order API"
     begin
         // Re-read under the codeunit so posting runs against a clean, committed record.
         SalesHeader.GetBySystemId(Rec.SystemId);
-        ShipmentNo := Mgt.PostShipOnly(SalesHeader);
+        ShipmentNo := Mgt.PostShipOnlyOn(SalesHeader, PostingDate);
         ActionContext.SetObjectType(ObjectType::Page);
         ActionContext.SetObjectId(Page::"PK Sales Order API");
         ActionContext.AddEntityKey(Rec.FieldNo(SystemId), Rec.SystemId);
