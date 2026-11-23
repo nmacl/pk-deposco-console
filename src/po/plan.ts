@@ -60,7 +60,9 @@ export function planReceipt(bcLines: PlanLine[], receipts: PlanReceipt[]): Recei
     if (!Number.isFinite(seq)) { plan.stats.unparseable++; plan.log.push(`⚠ unparseable receipt lineNumber "${r.lineNumber}" — skipped`); continue; }
     plan.receiptSeqs.add(seq);
     const line = orig.get(seq);
-    if (line && same(line.webshopVariantCode, r.item)) { depBySeq.set(seq, (depBySeq.get(seq) ?? 0) + r.quantity); continue; }
+    // A line whose WebshopVariantCode went blank after the push still matches by line number —
+    // it was pushed with one, so Deposco's item on that line IS this line's item.
+    if (line && (!line.webshopVariantCode || same(line.webshopVariantCode, r.item))) { depBySeq.set(seq, (depBySeq.get(seq) ?? 0) + r.quantity); continue; }
     const key = r.item.toUpperCase();
     const a = depAdded.get(key) ?? { item: r.item, qty: 0, why: new Set<string>() };
     a.qty += r.quantity;
