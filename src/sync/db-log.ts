@@ -76,7 +76,14 @@ export async function logEvent(ev: SyncEvent): Promise<void> {
     if (!legacyEvents) {
       await p.query(
         `insert into sync_events(${cols}) values(${vals})
-         on conflict (dedupe_key) do update set hits = sync_events.hits + 1, last_ts = now()`, params);
+         on conflict (dedupe_key) do update set hits = sync_events.hits + 1, last_ts = now(),
+           -- A later success on the same key RESOLVES an earlier failure (an inventory adjustment
+           -- that timed out and then posted, or a dead-letter that was replayed). Without this the
+           -- row said 'fail' forever and every list of failures over-counted.
+           status  = case when sync_events.status = 'fail' and excluded.status in ('ok','skip') then excluded.status  else sync_events.status  end,
+           action  = case when sync_events.status = 'fail' and excluded.status in ('ok','skip') then excluded.action  else sync_events.action  end,
+           message = case when sync_events.status = 'fail' and excluded.status in ('ok','skip') then excluded.message else sync_events.message end,
+           detail  = case when sync_events.status = 'fail' and excluded.status in ('ok','skip') then excluded.detail  else sync_events.detail  end`, params);
       return;
     }
   } catch (e) {
@@ -87,6 +94,31 @@ export async function logEvent(ev: SyncEvent): Promise<void> {
   try {
     await p.query(`insert into sync_events(${cols}) values(${vals}) on conflict (dedupe_key) do nothing`, params);
   } catch (e) { console.warn(`[db-log] logEvent: ${(e as Error).message}`); }
+}
+
+/**
+ * Inventory adjustments BC rejected outright (dead-lettered, never retried) and that have not
+ * posted since. Feeds the console's CSV export and the worker's --retry-dead.
+ *
+ * Ids 4124-7452 are excluded: that is the 2026-11-09/10 window when Deposco's Inventory General
+ * Ledger feed carried bin moves, shipments and receipts labelled "Adjustment". None of those are
+ * stock changes, and the real manual adjustments from that window were posted by hand.
+ */
+export interface DeadInvAdjustment { id: number; sku: string; facility: string; quantity: number; error: string }
+export async function deadLetteredInvAdjustments(): Promise<DeadInvAdjustment[]> {
+  const p = getPool();
+  if (!p) return [];
+  const r = await p.query(
+    `select distinct on (entity_id::int) entity_id::int as id, coalesce(detail->>'item', detail->>'webshop') as sku,
+            coalesce(detail->>'facility','') as facility, coalesce((detail->>'quantity')::numeric, 0) as quantity,
+            coalesce(detail->>'error', message) as error
+       from sync_events e
+      where worker='inv_pull' and status='fail' and entity_id ~ '^[0-9]+$'
+        and coalesce(detail->>'transient','false') = 'false'
+        and entity_id::int not between 4124 and 7452
+        and not exists (select 1 from sync_events o where o.worker='inv_pull' and o.entity_id=e.entity_id and o.status in ('ok','desync'))
+      order by entity_id::int, ts desc`);
+  return r.rows.map((x) => ({ id: x.id, sku: x.sku ?? '', facility: x.facility, quantity: Number(x.quantity), error: String(x.error ?? '') }));
 }
 
 /**

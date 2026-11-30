@@ -21,6 +21,11 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import pg from 'pg';
 import { sweepAlerts, recentAlerts, channelsConfigured } from './dist/sync/alerts.js';
+import { deadLetteredInvAdjustments } from './dist/sync/db-log.js';
+import { resolveByWebshopCode } from './dist/sync/inventory.js';
+import { loadBcConfig } from './dist/sync/config.js';
+import { mapWithConcurrency } from './dist/sync/bc-client.js';
+import { getBcToken } from './dist/auth.js';
 
 // Lazy read-only pool for rendering the sync logs (sync_runs / sync_events). Null if
 // DATABASE_URL isn't set — the /logs view then shows "logging not configured".
@@ -242,6 +247,8 @@ const PAGE = /* html */ `<!doctype html><html><head><meta charset="utf-8"/>
   <button class="post" id="btnPost" disabled>② Ship / Receive → BC</button>
   <span class="sep"></span>
   <button class="inv" id="btnInvPull">Inventory Pull (Deposco → BC)</button>
+  <button class="inv" id="btnInvRetryDead" title="Inventory adjustments BC rejected are never retried on their own. After fixing the cause in BC (blocked variant, missing stock …), click to replay all of them. Already-posted ones are skipped.">Retry dead-lettered inventory</button>
+  <a href="/inv/dead-letters.csv" style="font-size:12px;color:#8957e5;" title="Item No, Variant Code, Webshop Variant Code and total quantity of every dead-lettered adjustment — for a BC item journal">⬇ dead-lettered CSV</a>
   <button class="inv" id="btnRetryChronic" title="Orders whose BC post-back has failed 2+ days are only retried hourly. After fixing them in BC, click to retry all of them on the next scheduled tick.">Retry chronic now</button>
   <button class="clear" id="btnClear">Clear log</button>
 </div>
@@ -276,16 +283,17 @@ function run(mode){
 }
 $('btnPush').onclick=()=>run('push');
 $('btnPost').onclick=()=>run('post');
-function runInvPull(){
-  line('\\n──────── INVENTORY PULL (Deposco → BC)  '+new Date().toLocaleTimeString()+' ────────','run');
-  $('btnInvPull').disabled=true;
-  const es=new EventSource('/inv?dir=pull');
+function runInvPull(dir){
+  line('\\n──────── INVENTORY '+(dir==='retry-dead'?'RETRY DEAD-LETTERED':'PULL')+' (Deposco → BC)  '+new Date().toLocaleTimeString()+' ────────','run');
+  $('btnInvPull').disabled=true; $('btnInvRetryDead').disabled=true;
+  const es=new EventSource('/inv?dir='+dir);
   es.onmessage=(e)=>line(e.data, classify(e.data));
-  const stop=()=>{ $('btnInvPull').disabled=false; es.close(); };
+  const stop=()=>{ $('btnInvPull').disabled=false; $('btnInvRetryDead').disabled=false; es.close(); };
   es.addEventListener('done',(e)=>{ line('▸ exit '+e.data,'dim'); stop(); });
   es.onerror=()=>{ line('▸ stream closed','dim'); stop(); };
 }
-$('btnInvPull').onclick=runInvPull;
+$('btnInvPull').onclick=()=>runInvPull('pull');
+$('btnInvRetryDead').onclick=()=>{ if(confirm('Replay every dead-lettered inventory adjustment into BC? Anything someone already entered in BC by hand will be posted a second time.')) runInvPull('retry-dead'); };
 function retryChronic(){
   const b=$('btnRetryChronic'); b.disabled=true;
   line('\\n──────── RETRY CHRONIC  '+new Date().toLocaleTimeString()+' ────────','run');
@@ -624,6 +632,25 @@ const server = createServer((req, res) => {
     })();
     return;
   }
+  // Dead-lettered inventory adjustments, netted per SKU, shaped for a BC item journal.
+  if (url.pathname === '/inv/dead-letters.csv') {
+    (async () => {
+      const dead = await deadLetteredInvAdjustments();
+      const cfg = loadBcConfig(); const token = await getBcToken(cfg);
+      const bySku = new Map();
+      for (const d of dead) { const r = bySku.get(d.sku) ?? { qty: 0, ids: [] }; r.qty += d.quantity; r.ids.push(d.id); bySku.set(d.sku, r); }
+      const cell = (v) => { const t = String(v ?? ''); return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+      const out = ['item_no,variant_code,webshop_variant_code,quantity,deposco_adjustment_ids'];
+      // ~4 s per BC lookup, so not one at a time. Blank item/variant = no BC variant for this SKU.
+      out.push(...await mapWithConcurrency([...bySku], 8, async ([sku, r]) => {
+        const ref = await resolveByWebshopCode(cfg, token, sku).catch(() => null);
+        return [ref?.itemNo, ref?.variantCode, sku, r.qty, r.ids.join(' ')].map(cell).join(',');
+      }));
+      res.writeHead(200, { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="inv-dead-letters-${new Date().toISOString().slice(0, 10)}.csv"` });
+      res.end('\uFEFF' + out.join('\r\n') + '\r\n');
+    })().catch((e) => { res.writeHead(500, { 'Content-Type': 'text/plain' }); res.end(`export failed: ${e.message}`); });
+    return;
+  }
   // Inventory-adjustment sync — one batch PULL tick (Deposco → BC). Not order-scoped.
   // Push (BC → Deposco) is intentionally not exposed: Deposco's inventoryAdjustments endpoint
   // is read-only and the write path needs the DISCRETE_INVENTORY_API subscription (off on HIVE).
@@ -634,8 +661,8 @@ const server = createServer((req, res) => {
     // Share the scheduler's run-lock so a manual click can't overlap a scheduled tick.
     if (invBusy) { send('⚠ a scheduled/previous inventory sync is still running — try again in a moment'); res.write('event: done\ndata: 1\n\n'); res.end(); return; }
     invBusy = true;
-    const args = [resolve(ROOT, 'dist/inv/sync-inv.js'), '--once', '--pull-only'];
-    send('▸ inventory pull: node dist/inv/sync-inv.js --once --pull-only');
+    const args = [resolve(ROOT, 'dist/inv/sync-inv.js'), ...(url.searchParams.get('dir') === 'retry-dead' ? ['--retry-dead'] : ['--once', '--pull-only'])];
+    send(`▸ inventory: node dist/inv/sync-inv.js ${args.slice(1).join(' ')}`);
     const child = spawn('node', args, { cwd: ROOT, env: { ...process.env, SYNC_TRIGGER: 'manual' } });
 
     let buf = '';

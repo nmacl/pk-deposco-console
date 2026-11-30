@@ -30,6 +30,7 @@
  *   node dist/inv/sync-inv.js --pull-only | --push-only
  *   node dist/inv/sync-inv.js --dry-run       log what it WOULD post, mutate nothing
  *   node dist/inv/sync-inv.js --adj 111       pull one Deposco adjustment by id (forces pull)
+ *   node dist/inv/sync-inv.js --retry-dead    replay every dead-lettered adjustment (true adjustments only)
  *
  * Env: INV_SYNC_INTERVAL_MS(60000), INV_PULL_ENABLED(false), INV_PUSH_ENABLED(false),
  *      INV_PUSH_ENABLED is the ONLY way to enable BC->Deposco; --once does not imply it.
@@ -47,7 +48,7 @@ import {
   fetchInventoryAdjustments, postInventoryAdjustment, fetchBcAdjustmentEntries,
   maxBcAdjustmentEntryNo, postBcAdjustment, resolveByWebshopCode, resolveWebshopCode, companyIdFor,
 } from '../sync/inventory.js';
-import { startRun, finishRun, logEvent, closeDb, readCursor, writeCursor, hasDb, type SyncEvent } from '../sync/db-log.js';
+import { startRun, finishRun, logEvent, closeDb, readCursor, writeCursor, hasDb, deadLetteredInvAdjustments, type SyncEvent } from '../sync/db-log.js';
 
 const INTERVAL_MS = parseInt(process.env.INV_SYNC_INTERVAL_MS ?? '60000', 10);
 const PULL_ENABLED = (process.env.INV_PULL_ENABLED ?? 'false').toLowerCase() === 'true';
@@ -122,7 +123,10 @@ async function deadLetter(entry: Record<string, unknown>): Promise<void> {
 // end. A hard failure (unmappable item, unexpected BC error) is dead-lettered and the batch
 // continues — one bad adjustment never blocks the rest.
 interface Desync { id: number; webshop: string; item: string; location: string; requested: number; posted: number; note: string }
-async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: string, state: State, onlyId?: number): Promise<void> {
+// `only` = replay these ids and leave the cursor alone. A single --adj replay reads the feed
+// unfiltered (so a MAD can be pulled by id); --retry-dead keeps the true-adjustment filter, so it
+// can never post a bin move or shipment row.
+async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: string, state: State, only?: { ids: Set<number>; unfiltered: boolean }): Promise<void> {
   const dToken = await getDeposcoToken(deposcoCfg);
   const bToken = await getBcToken(cfg);
   // Ask Deposco for true adjustments only. With its Inventory General Ledger switched on (2026-11-09
@@ -135,12 +139,13 @@ async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: str
   // Cost: while the ledger is on, real manual adjustments are written as MAD and the filter hides
   // those too — nothing posts rather than everything. A single --adj replay stays unfiltered so one
   // of those can still be pulled by id.
-  const all = await fetchInventoryAdjustments(deposcoCfg, dToken, onlyId ? {} : { actionType: 'Adjustment' });
+  const all = await fetchInventoryAdjustments(deposcoCfg, dToken, only?.unfiltered ? {} : { actionType: 'Adjustment' });
 
   let inRange = all.filter((a) => a.self?.id != null);
-  if (onlyId) inRange = inRange.filter((a) => a.self.id === onlyId);
+  if (only) inRange = inRange.filter((a) => only.ids.has(a.self.id));
   else inRange = inRange.filter((a) => a.self.id > state.lastDeposcoAdjId);
   inRange.sort((a, b) => a.self.id - b.self.id); // chronological — apply in the order Deposco recorded them
+  if (only && inRange.length < only.ids.size) console.log(`[pull] ${only.ids.size - inRange.length} of ${only.ids.size} requested id(s) are not in Deposco's adjustment feed (not a true adjustment, or too old) — left alone`);
   if (inRange.length === 0) { console.log(`[pull] no new adjustments (cursor id=${state.lastDeposcoAdjId})`); return; }
   console.log(`[pull] ${inRange.length} adjustment(s) #${inRange[0].self.id}-#${inRange[inRange.length - 1].self.id} → BC (exactly-once, floor-at-zero)`);
 
@@ -151,7 +156,7 @@ async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: str
 
   const desyncs: Desync[] = [];
   let posted = 0, floored = 0, skipped = 0, failed = 0;
-  const advance = (id: number) => { if (!onlyId) state.lastDeposcoAdjId = Math.max(state.lastDeposcoAdjId, id); };
+  const advance = (id: number) => { if (!only) state.lastDeposcoAdjId = Math.max(state.lastDeposcoAdjId, id); };
 
   for (const a of inRange) {
     const id = a.self.id;
@@ -161,7 +166,7 @@ async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: str
 
       const webshop = a.item?.businessKey?.number ?? '';
       const ref = await resolveByWebshopCode(cfg, bToken, webshop);
-      if (!ref) { console.warn(`[pull] #${id}: no BC variant for '${webshop}' — DEAD-LETTER`); await deadLetter({ id, webshop, reason: 'no BC variant' }); failed++; await ev(id, 'fail', { side: 'bc', message: `no BC variant for '${webshop}'`, detail: { webshop } }); advance(id); await saveState(state); continue; }
+      if (!ref) { console.warn(`[pull] #${id}: no BC variant for '${webshop}' — DEAD-LETTER`); await deadLetter({ id, webshop, reason: 'no BC variant' }); failed++; await ev(id, 'fail', { side: 'bc', message: `no BC variant for '${webshop}'`, detail: { webshop, facility: a.facility?.businessKey?.number, quantity: a.quantity, transient: false } }); advance(id); await saveState(state); continue; }
       const location = facilityToLocation(a.facility?.businessKey?.number ?? DEFAULT_FACILITY);
       const desc = `#${id} ${webshop} → ${ref.itemNo}/${ref.variantCode} @${location} ${a.quantity > 0 ? '+' : ''}${a.quantity}`;
 
@@ -327,7 +332,14 @@ async function main(): Promise<void> {
   // Single-adjustment pull (web-UI button / manual replay).
   if (adjArg != null) {
     console.log(`[inv] single pull of Deposco adjustment #${adjArg}${DRY_RUN ? ' (dry-run)' : ''}`);
-    await pull(cfg, deposcoCfg, companyId, state, adjArg);
+    await pull(cfg, deposcoCfg, companyId, state, { ids: new Set([adjArg]), unfiltered: true });
+    await closeDb();
+    return;
+  }
+  if (process.argv.includes('--retry-dead')) {
+    const dead = await deadLetteredInvAdjustments();
+    console.log(`[inv] retrying ${dead.length} dead-lettered adjustment(s)${DRY_RUN ? ' (dry-run)' : ''}: ${dead.map((d) => d.id).join(', ') || 'none'}`);
+    if (dead.length) await pull(cfg, deposcoCfg, companyId, state, { ids: new Set(dead.map((d) => d.id)), unfiltered: false });
     await closeDb();
     return;
   }
