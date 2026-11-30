@@ -147,7 +147,7 @@ const WMS_LOCATIONS = new Set((process.env.SO_WMS_LOCATIONS ?? 'WESTERLY').split
  */
 interface Candidate { no: string; header: BcRow; lines: BcRow[]; units: number }
 
-async function loadCandidates(odata: string, token: string): Promise<Candidate[]> {
+async function loadCandidates(bcCfg: BcConfig, odata: string, token: string): Promise<Candidate[]> {
   // Headers per prefix, then ALL WESTERLY item lines in one paged read (bcGetAll follows
   // @odata.nextLink — BC pages this at ~500 and a single-page read would silently truncate).
   const heads = new Map<string, BcRow>();
@@ -162,11 +162,15 @@ async function loadCandidates(odata: string, token: string): Promise<Candidate[]
     for (const h of await bcGetAll<BcRow>(url, token)) heads.set(pick(h, 'No'), h);
   }
 
-  const wms = [...WMS_LOCATIONS].map((l) => `Location_Code eq '${odataStr(l)}'`).join(' or ');
-  const linesUrl = `${odata}/Sales_Order_Line?$filter=${encodeURIComponent(`Type eq 'Item' and (${wms})`)}&$select=Document_No,Line_No,No,WebshopVariantCode,Location_Code,Type,Quantity,Quantity_Shipped,Unit_Price`;
+  // Lines come from OUR API page (bmiSalesOrderLines), not the Sales_Order_Line OData page. After
+  // BC's 2026-11 upgrade that page went to ~100 ms a row and the all-WESTERLY read timed out or
+  // hit a Sales Line lock (HTTP 409) on every tick, so no order was selected and nothing pushed
+  // for days. The API page returns the same rows (6,653) in ~4 s.
+  const wms = [...WMS_LOCATIONS].map((l) => `locationCode eq '${odataStr(l)}'`).join(' or ');
+  const linesUrl = `${bmiApiBase(bcCfg)}/companies(${await getCompanyId(bcCfg, token)})/bmiSalesOrderLines?$filter=${encodeURIComponent(`type eq 'Item' and (${wms})`)}&$select=documentNo,lineNo,quantity`;
   const byOrder = new Map<string, BcRow[]>();
   for (const l of await bcGetAll<BcRow>(linesUrl, token)) {
-    const doc = pick(l, 'Document_No');
+    const doc = pick(l, 'documentNo');
     if (!heads.has(doc)) continue;              // not a Released/open order we care about
     const arr = byOrder.get(doc) ?? [];
     arr.push(l);
@@ -175,7 +179,7 @@ async function loadCandidates(odata: string, token: string): Promise<Candidate[]
 
   const out: Candidate[] = [];
   for (const [no, lines] of byOrder) {
-    out.push({ no, header: heads.get(no) as BcRow, lines, units: lines.reduce((s, l) => s + numOf(l, 'Quantity'), 0) });
+    out.push({ no, header: heads.get(no) as BcRow, lines, units: lines.reduce((s, l) => s + numOf(l, 'quantity'), 0) });
   }
   // Oldest document number first, so a backlog drains in a predictable order.
   out.sort((a, b) => (a.no < b.no ? -1 : a.no > b.no ? 1 : 0));
@@ -1392,7 +1396,7 @@ async function tick(bcCfg: BcConfig, deposcoCfg: DeposcoConfig): Promise<void> {
   let toPush: Candidate[] = [];
   try {
     const [candidates, inDeposco] = await Promise.all([
-      loadCandidates(odata, bcToken),
+      loadCandidates(bcCfg, odata, bcToken),
       fetchAllCustomerOrderNumbers(deposcoCfg, await getDeposcoToken(deposcoCfg)),
     ]);
     const missing = candidates.filter((c) => !inDeposco.has(c.no));
