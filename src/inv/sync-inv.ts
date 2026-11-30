@@ -205,7 +205,7 @@ async function pull(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, companyId: str
       // failure as transient, so a permanent 400 (#227, insufficient BC inventory) held the
       // cursor from Aug 14 and 298 adjustments queued behind it unimported.
       const status = e.response?.status ?? (err as { httpStatus?: number }).httpStatus;
-      const transient = /deadlock/i.test(body) || status === 429 || (status !== undefined && status >= 500) || (status === undefined && !e.response);
+      const transient = /deadlock|EntityWithSameKeyExists/i.test(body) || status === 429 || (status !== undefined && status >= 500) || (status === undefined && !e.response);
 
       // Say WHAT was lost, not just that something failed. authReq throws a plain Error (the
       // status is already baked into its message), so `e.response?.status` is undefined here and
