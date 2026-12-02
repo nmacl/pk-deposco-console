@@ -23,6 +23,10 @@
  * Gates: RO_PUSH_ENABLED (push to Deposco), RO_POST_ENABLED (post receipts in BC).
  * A --order run forces both on for that one order.
  *
+ * Stocked returns (see rule.ts): from RO_STOCK_RETURNS_FROM (a return order no.; blank = off), a
+ * stocked variant on a holding location (RO_HOLDING_LOCATIONS, default RETURN,DROPSHIP) is pushed
+ * too, and moved to the warehouse location in BC at the moment Deposco receives it.
+ *
  * Env: RO_SYNC_INTERVAL_MS (60000), RO_PREFIX (SRTO), RO_PER_TICK (250),
  *      RO_WMS_LOCATIONS (default = TO_WMS_LOCATIONS or WESTERLY), DEPOSCO_*, BC_*.
  */
@@ -31,7 +35,8 @@ import { type AxiosError } from 'axios';
 import { getBcToken } from '../auth.js';
 import { getDeposcoToken, type DeposcoConfig } from '../deposco.js';
 import { loadBcConfig, loadDeposcoConfig, type SyncBcConfig } from '../sync/config.js';
-import { bmiApiBase, getCompanyId, authReq } from '../sync/bc-client.js';
+import { bmiApiBase, bcOdataBase, getCompanyId, authReq } from '../sync/bc-client.js';
+import { returnLineTarget, type ReturnRule } from './rule.js';
 import { postDeposcoOrder, lookupDeposcoOrderId, fetchReceivedFromPurchaseOrder, fetchDeposcoReceipts, latestReceiptDate, todayLocal } from '../sync/orders.js';
 import { startRun, finishRun, logEvent, closeDb, dailyDedupe } from '../sync/db-log.js';
 
@@ -58,6 +63,14 @@ const WMS_LOCATIONS = new Set(
 // an empty threshold refuses to tick rather than silently syncing all of history.
 const THRESHOLD = process.env.RO_THRESHOLD ?? '';
 
+const RULE: ReturnRule = {
+  wms: WMS_LOCATIONS,
+  holding: new Set((process.env.RO_HOLDING_LOCATIONS ?? 'RETURN,DROPSHIP').split(',').map((s) => s.trim().toUpperCase()).filter(Boolean)),
+  from: process.env.RO_STOCK_RETURNS_FROM ?? '',
+};
+// Where a stocked return is received: the (first) WMS location.
+const RECEIVE_LOCATION = [...WMS_LOCATIONS][0];
+
 const esc = (s: string): string => s.replace(/'/g, "''");
 const toDate = (iso: string): string => (iso && iso !== '0001-01-01' ? iso.slice(0, 10) : '');
 const toDateTime = (iso: string): string => { const d = toDate(iso); return d ? `${d}T00:00:00Z` : ''; };
@@ -72,6 +85,7 @@ interface RoLine {
   '@odata.etag'?: string; systemId: string; documentNo: string; lineNo: number; type: string;
   itemNo: string; variantCode: string; webshopVariantCode: string; locationCode: string;
   description: string; quantity: number; returnQtyToReceive: number; returnQtyReceived: number;
+  stockItem?: boolean;
 }
 
 async function listReturnOrders(bmi: string, token: string): Promise<RoHeader[]> {
@@ -87,7 +101,7 @@ async function getReturnOrder(bmi: string, token: string, no: string): Promise<R
   return (await authReq<{ value: RoHeader[] }>('get', url, token)).value?.[0] ?? null;
 }
 
-async function getLines(bmi: string, token: string, no: string): Promise<RoLine[]> {
+async function getLines(cfg: SyncBcConfig, bmi: string, token: string, no: string): Promise<RoLine[]> {
   const url = `${bmi}/bmiSalesReturnLines?$filter=${encodeURIComponent(`documentNo eq '${esc(no)}'`)}`;
   const lines = (await authReq<{ value: RoLine[] }>('get', url, token)).value ?? [];
   // UPG doesn't reliably stamp WebshopVariantCode everywhere (blank on transfer lines; assume the
@@ -102,12 +116,18 @@ async function getLines(bmi: string, token: string, no: string): Promise<RoLine[
       if (code) l.webshopVariantCode = code;
     }
   }
+  // Stock Item lives on the Item Variant (another extension's field) and is only exposed on the
+  // Item_Variants web service. Read it only for lines the stocked rule could apply to.
+  const held = RULE.from && no >= RULE.from ? lines.filter((l) => l.type === 'Item' && l.itemNo && RULE.holding.has((l.locationCode ?? '').toUpperCase())) : [];
+  for (const itemNo of new Set(held.map((l) => l.itemNo))) {
+    const vurl = `${bcOdataBase(cfg)}/Item_Variants?$select=Code,Stock_Item&$filter=${encodeURIComponent(`Item_No eq '${esc(itemNo)}'`)}`;
+    const vs = (await authReq<{ value: { Code: string; Stock_Item?: boolean }[] }>('get', vurl, token)).value ?? [];
+    const stocked = new Set(vs.filter((v) => v.Stock_Item === true).map((v) => String(v.Code).toUpperCase()));
+    for (const l of held.filter((h) => h.itemNo === itemNo)) l.stockItem = stocked.has(String(l.variantCode).toUpperCase());
+  }
   return lines;
 }
 
-// WMS-located item lines with a resolvable webshop code are what Deposco can receive.
-const pushable = (l: RoLine): boolean =>
-  l.type === 'Item' && WMS_LOCATIONS.has((l.locationCode ?? '').toUpperCase()) && !!l.webshopVariantCode && l.quantity > 0;
 
 // ── Push: return order → Deposco purchaseOrder (upsert by number) ───────────
 function buildAsPurchaseOrder(h: RoHeader, lines: RoLine[]): unknown {
@@ -136,15 +156,15 @@ type PushOutcome =
   | { kind: 'none'; attempted: number; noVariant: number; nonWms: number };
 
 async function pushReturn(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, bmi: string, token: string, h: RoHeader): Promise<PushOutcome> {
-  const raw = await getLines(bmi, token, h.no);
-  const ok = raw.filter(pushable);
+  const raw = await getLines(cfg, bmi, token, h.no);
+  const ok = raw.filter((l) => returnLineTarget(h.no, l, RULE) !== null);
   if (ok.length === 0) {
     const nonWms = raw.filter((l) => l.type === 'Item' && !WMS_LOCATIONS.has((l.locationCode ?? '').toUpperCase())).length;
     const noVariant = raw.filter((l) => l.type === 'Item' && l.quantity > 0 && !l.webshopVariantCode).length;
     console.warn(`[push] ${h.no}: ⚠ 0 pushable line(s) — NOTHING sent (${nonWms} non-WMS location, ${noVariant} missing WebshopVariantCode, of ${raw.length})`);
     return { kind: 'none', attempted: raw.length, noVariant, nonWms };
   }
-  for (const l of ok) console.log(`  L${l.lineNo} item=${l.itemNo} → ${l.webshopVariantCode} qty=${l.quantity}`);
+  for (const l of ok) console.log(`  L${l.lineNo} item=${l.itemNo} → ${l.webshopVariantCode} qty=${l.quantity}${returnLineTarget(h.no, l, RULE) === 'flip' ? ` (stocked, on ${l.locationCode} — moves to ${RECEIVE_LOCATION} when received)` : ''}`);
   await postDeposcoOrder(cfg, deposcoCfg, '/orders/purchaseOrders', buildAsPurchaseOrder(h, ok), h.no, `${ok.length} line(s) as PO (return receive)`, { worker: 'ro' });
   return { kind: 'pushed', lines: ok.length };
 }
@@ -163,14 +183,24 @@ async function pullReturn(cfg: SyncBcConfig, deposcoCfg: DeposcoConfig, bmi: str
   console.log(`[pull] ${h.no}: Deposco received ${[...byLine].map(([k, v]) => `L${k}=${v}`).join(' ') || '(none)'}`);
 
   const token = await getBcToken(cfg);
-  const lines = await getLines(bmi, token, h.no);
+  const lines = await getLines(cfg, bmi, token, h.no);
   let staged = 0;
   for (const l of lines) {
     const dep = byLine.get(l.lineNo) ?? 0;
     const toPost = dep - (l.returnQtyReceived ?? 0);
     if (toPost <= 0) continue;
+    let etag = String(l['@odata.etag'] ?? '*');
+    if (returnLineTarget(h.no, l, RULE) === 'flip') {
+      // Stocked return received by the warehouse: move the line there first (AL 2.27
+      // receiveLocationCode — changes Location Code on the Released order), then stage the qty.
+      const moved = await authReq<RoLine>('patch', `${bmi}/bmiSalesReturnLines(${l.systemId})`, token,
+        { data: { receiveLocationCode: RECEIVE_LOCATION }, headers: { 'If-Match': etag } });
+      if ((moved?.locationCode ?? '').toUpperCase() !== RECEIVE_LOCATION.toUpperCase()) throw new Error(`L${l.lineNo}: BC did not move the line from ${l.locationCode} to ${RECEIVE_LOCATION} (is AL 2.27 published?) — not receiving it on ${l.locationCode}`);
+      console.log(`  L${l.lineNo} ${l.itemNo}: location ${l.locationCode} → ${RECEIVE_LOCATION}`);
+      etag = String(moved['@odata.etag'] ?? '*');
+    }
     await authReq('patch', `${bmi}/bmiSalesReturnLines(${l.systemId})`, token,
-      { data: { returnQtyToReceive: toPost }, headers: { 'If-Match': String(l['@odata.etag'] ?? '*') } });
+      { data: { returnQtyToReceive: toPost }, headers: { 'If-Match': etag } });
     console.log(`  L${l.lineNo} ${l.itemNo}: deposco=${dep} bc=${l.returnQtyReceived} → returnQtyToReceive = ${toPost}`);
     staged += toPost;
   }
