@@ -78,6 +78,19 @@ page 60206 "PK Transfer Order Header API"
         ActionContext.SetResultCode(WebServiceActionResultCode::Get);
     end;
 
+    // 2.29: cancel = delete an Open, never-sent transfer order (rules in "PK Transfer Order Cancel Mgt"):
+    //   POST .../bmiTransferHeaders({systemId})/Microsoft.NAV.cancel
+    [ServiceEnabled]
+    procedure cancel(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Transfer Order Cancel Mgt";
+        TransferHeader: Record "Transfer Header";
+    begin
+        TransferHeader.GetBySystemId(Rec.SystemId);
+        Mgt.Cancel(TransferHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Deleted);
+    end;
+
     trigger OnAfterGetRecord()
     var
         OptField: Codeunit "PK Optional Field";

@@ -48,4 +48,17 @@ page 60225 "PK Purchase Order Header API"
         ActionContext.AddEntityKey(Rec.FieldNo(SystemId), Rec.SystemId);
         ActionContext.SetResultCode(WebServiceActionResultCode::Get);
     end;
+
+    // 2.29: cancel = delete an Open, never-sent purchase order (rules in "PK Purch Order Cancel Mgt"):
+    //   POST .../bmiPurchaseHeaders({systemId})/Microsoft.NAV.cancel
+    [ServiceEnabled]
+    procedure cancel(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Purch Order Cancel Mgt";
+        PurchaseHeader: Record "Purchase Header";
+    begin
+        PurchaseHeader.GetBySystemId(Rec.SystemId);
+        Mgt.Cancel(PurchaseHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Deleted);
+    end;
 }

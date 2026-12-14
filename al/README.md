@@ -31,6 +31,7 @@ plus the inventory-adjustment write path (item-journal post).
 | `PKTransferShipmentRead.Page` (60218) | API page | **2.18** `bmiTransferShipments` — read posted transfer shipments incl. the Deposco fields (the TO worker's "untracked?" check + backfill source). |
 | `PKSalespersonAPI.Page` (60219) | API page | **2.18** `bmiSalespersons` — Salesperson/Purchaser code → name (CO push → Deposco customAttribute5). |
 | `PKTransferOrderCreate.Table` (60218, temporary) / `PKTransferOrderCreateMgt.Codeunit` (60234) / `PKTransferOrderCreateAPI.Page` (60226) | Table / Codeunit / API page | **2.28** `bmiTransferOrderCreates` (insert only) — creates a transfer order header without the OData `TransferOrders` service. Repeated `externalId` returns the first order (`created=false`, `DUPLICATE: …`). Optional `salesOrderNo` (written into `PK_SalesOrderNo`, field 50250, by name at runtime), `noSeriesCode` and `transferTo*` address overrides. |
+| `PKTransferOrderCancelMgt.Codeunit` (60235) / `PKPurchOrderCancelMgt.Codeunit` (60236) | Codeunit | **2.29** bound action `cancel` on `bmiTransferHeaders` and `bmiPurchaseHeaders` (PC-2961) — deletes the document with its lines (triggers on). Refused unless Status is Open, `PK Deposco Status` is blank and no line has a shipped/received quantity. Elevated Delete lives in the codeunits. |
 | `PKDeposcoReadAPI.PermissionSet` | PermissionSet | Grants all pages/codeunits/tabledata. |
 
 **2.18 also changed:** `bmiPurchaseReceipts` accepts an optional `postingDate` (receipt posts on the
