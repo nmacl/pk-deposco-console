@@ -53,6 +53,8 @@ page 60206 "PK Transfer Order Header API"
                 // 2.23: Deposco "Current Status" mirrored onto the open transfer (see the tableextension).
                 field(deposcoStatus; Rec."PK Deposco Status") { }
                 field(deposcoStatusAt; Rec."PK Deposco Status At") { }
+                // 2.28: Sourcing Document Id the header was created for (bmiTransferOrderCreates).
+                field(externalId; Rec."PK External Id") { }
             }
         }
     }

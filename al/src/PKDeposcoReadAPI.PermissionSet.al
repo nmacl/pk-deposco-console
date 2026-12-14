@@ -26,6 +26,11 @@ permissionset 60200 "PK Deposco Read API"
         // 2.24: Deposco status on purchase orders (bound action on the new header API page).
         page "PK Purchase Order Header API" = X,
         codeunit "PK Purch Deposco Status Mgt" = X,
+        // 2.28: transfer order header create (bmiTransferOrderCreates). The elevated Insert on
+        // Transfer Header is granted on the codeunit itself.
+        page "PK Transfer Order Create API" = X,
+        codeunit "PK Transfer Order Create Mgt" = X,
+        tabledata "PK Transfer Order Create" = RIMD,
         tabledata "PK Transfer Ship Tracking" = RIMD,
         tabledata "Transfer Shipment Header" = RM,
         tabledata "Salesperson/Purchaser" = R,

@@ -25,5 +25,18 @@ tableextension 60239 "PK Transfer Header Ext" extends "Transfer Header"
             DataClassification = CustomerContent;
             Editable = false;
         }
+        // 2.28: Salesforce Sourcing Document Id, set once by "PK Transfer Order Create Mgt" (60234).
+        // Lets a repeated create request find the transfer order it already made.
+        field(60502; "PK External Id"; Text[50])
+        {
+            Caption = 'External Id';
+            DataClassification = CustomerContent;
+            Editable = false;
+        }
+    }
+
+    keys
+    {
+        key(PKExternalId; "PK External Id") { }
     }
 }

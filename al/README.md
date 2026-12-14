@@ -30,11 +30,15 @@ plus the inventory-adjustment write path (item-journal post).
 | `PKTransferShipTracking.Table` (60217) / `PKTransferShipTrackingMgt.Codeunit` (60230) / `PKTransferShipTrackingAPI.Page` (60217) | Table / Codeunit / API page | **2.18** `bmiTransferShipmentTrackings` — twin of the sales tracking write path for posted TRANSFER shipments (elevated Modify on Transfer Shipment Header). Match by `shipmentNo` or `transferOrderNo`. |
 | `PKTransferShipmentRead.Page` (60218) | API page | **2.18** `bmiTransferShipments` — read posted transfer shipments incl. the Deposco fields (the TO worker's "untracked?" check + backfill source). |
 | `PKSalespersonAPI.Page` (60219) | API page | **2.18** `bmiSalespersons` — Salesperson/Purchaser code → name (CO push → Deposco customAttribute5). |
+| `PKTransferOrderCreate.Table` (60218, temporary) / `PKTransferOrderCreateMgt.Codeunit` (60234) / `PKTransferOrderCreateAPI.Page` (60226) | Table / Codeunit / API page | **2.28** `bmiTransferOrderCreates` (insert only) — creates a transfer order header without the OData `TransferOrders` service. Repeated `externalId` returns the first order (`created=false`, `DUPLICATE: …`). Optional `salesOrderNo` (written into `PK_SalesOrderNo`, field 50250, by name at runtime), `noSeriesCode` and `transferTo*` address overrides. |
 | `PKDeposcoReadAPI.PermissionSet` | PermissionSet | Grants all pages/codeunits/tabledata. |
 
 **2.18 also changed:** `bmiPurchaseReceipts` accepts an optional `postingDate` (receipt posts on the
 Deposco received date; `PK Purch Receive Mgt` validates it onto the header with dialogs hidden), and
 `bmiSalesReturnOrders` gained `Microsoft.NAV.postReceiptOn { postingDate }` next to `postReceipt`.
+
+**2.28:** `PK Transfer Header Ext` (60239) gains `PK External Id` (60502, Text[50], keyed), exposed read-only as
+`externalId` on `bmiTransferHeaders`; set by `bmiTransferOrderCreates` (PC-2960).
 
 **2.25:** `bmiSalesOrders` gained `Microsoft.NAV.postShipmentOn { postingDate }` — the order's Posting Date
 (only that date) is set to the Deposco ship date before the ship-only post (Stephanie, 2026-11-20).
