@@ -91,6 +91,19 @@ page 60206 "PK Transfer Order Header API"
         ActionContext.SetResultCode(WebServiceActionResultCode::Deleted);
     end;
 
+    // 2.32: release an order that has a sales order number (rules in "PK Transfer Order Release Mgt"):
+    //   POST .../bmiTransferHeaders({systemId})/Microsoft.NAV.release
+    [ServiceEnabled]
+    procedure release(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Transfer Order Release Mgt";
+        TransferHeader: Record "Transfer Header";
+    begin
+        TransferHeader.GetBySystemId(Rec.SystemId);
+        Mgt.Release(TransferHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Updated);
+    end;
+
     trigger OnAfterGetRecord()
     var
         OptField: Codeunit "PK Optional Field";

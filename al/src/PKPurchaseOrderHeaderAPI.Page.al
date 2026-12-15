@@ -61,4 +61,17 @@ page 60225 "PK Purchase Order Header API"
         Mgt.Cancel(PurchaseHeader);
         ActionContext.SetResultCode(WebServiceActionResultCode::Deleted);
     end;
+
+    // 2.32: release an order that has a sales order number (rules in "PK Purch Order Release Mgt"):
+    //   POST .../bmiPurchaseHeaders({systemId})/Microsoft.NAV.release
+    [ServiceEnabled]
+    procedure release(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Purch Order Release Mgt";
+        PurchaseHeader: Record "Purchase Header";
+    begin
+        PurchaseHeader.GetBySystemId(Rec.SystemId);
+        Mgt.Release(PurchaseHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Updated);
+    end;
 }

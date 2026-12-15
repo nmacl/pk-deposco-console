@@ -33,6 +33,9 @@ permissionset 60200 "PK Deposco Read API"
         // 2.29: cancel bound actions (PC-2961); the elevated Delete is in each codeunit's own Permissions.
         codeunit "PK Transfer Order Cancel Mgt" = X,
         codeunit "PK Purch Order Cancel Mgt" = X,
+        // 2.32: release bound action on the transfer and purchase header pages.
+        codeunit "PK Transfer Order Release Mgt" = X,
+        codeunit "PK Purch Order Release Mgt" = X,
         tabledata "PK Transfer Order Create" = RIMD,
         // 2.30: transfer order line create (bmiTransferOrderLineCreates); elevated writes are in the codeunit's Permissions.
         page "PK Transfer Line Create API" = X,
