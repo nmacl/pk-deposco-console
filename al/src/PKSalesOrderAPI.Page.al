@@ -152,4 +152,17 @@ page 60209 "PK Sales Order API"
         ActionContext.AddEntityKey(Rec.FieldNo(SystemId), Rec.SystemId);
         ActionContext.SetResultCode(WebServiceActionResultCode::Get);
     end;
+
+    // 2.33: release the sales order (rules in "PK Sales Order Release Mgt"):
+    //   POST .../bmiSalesOrders({systemId})/Microsoft.NAV.release
+    [ServiceEnabled]
+    procedure release(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Sales Order Release Mgt";
+        SalesHeader: Record "Sales Header";
+    begin
+        SalesHeader.GetBySystemId(Rec.SystemId);
+        Mgt.Release(SalesHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Updated);
+    end;
 }
