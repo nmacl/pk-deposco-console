@@ -34,6 +34,10 @@ permissionset 60200 "PK Deposco Read API"
         codeunit "PK Transfer Order Cancel Mgt" = X,
         codeunit "PK Purch Order Cancel Mgt" = X,
         tabledata "PK Transfer Order Create" = RIMD,
+        // 2.30: transfer order line create (bmiTransferOrderLineCreates); elevated writes are in the codeunit's Permissions.
+        page "PK Transfer Line Create API" = X,
+        codeunit "PK Transfer Line Create Mgt" = X,
+        tabledata "PK Transfer Line Create" = RIMD,
         tabledata "PK Transfer Ship Tracking" = RIMD,
         tabledata "Transfer Shipment Header" = RM,
         tabledata "Salesperson/Purchaser" = R,

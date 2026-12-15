@@ -61,6 +61,22 @@ codeunit 60221 "PK Optional Field"
         exit(true);
     end;
 
+    /// Integer write with the same interlock as TrySetText. Caller owns the RecRef.Modify().
+    procedure TrySetInteger(var RecRef: RecordRef; FieldNo: Integer; ExpectedName: Text; NewValue: Integer): Boolean
+    var
+        FldRef: FieldRef;
+    begin
+        if not RecRef.FieldExist(FieldNo) then
+            exit(false);
+        FldRef := RecRef.Field(FieldNo);
+        if FldRef.Type <> FieldType::Integer then
+            exit(false);
+        if not NameMatches(FldRef, ExpectedName) then
+            exit(false);
+        FldRef.Value := NewValue;
+        exit(true);
+    end;
+
     /// Decimal write with the same interlock as TrySetText. Caller owns the RecRef.Modify().
     procedure TrySetDecimal(var RecRef: RecordRef; FieldNo: Integer; ExpectedName: Text; NewValue: Decimal): Boolean
     var
