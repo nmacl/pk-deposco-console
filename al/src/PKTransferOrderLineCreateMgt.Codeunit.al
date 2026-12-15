@@ -7,7 +7,7 @@ codeunit 60237 "PK Transfer Line Create Mgt"
     Permissions = tabledata "Transfer Line" = RIM,
                   tabledata "Transfer Header" = R,
                   tabledata Item = R,
-                  tabledata "Sales Line" = R,
+                  tabledata "Sales Line" = RM,
                   tabledata "Reservation Entry" = RIM,
                   tabledata "Item Ledger Entry" = R,
                   tabledata "Item Journal Line" = R,
@@ -71,9 +71,21 @@ codeunit 60237 "PK Transfer Line Create Mgt"
                     Skipped := Skipped + ', SourceLineNo not written';
             RecRef.SetTable(TransferLine);
             if Req."Sales Line No." <> 0 then
-                if SalesLine.Get(SalesLine."Document Type"::Order, Req."Sales Order No.", Req."Sales Line No.") then
+                if SalesLine.Get(SalesLine."Document Type"::Order, Req."Sales Order No.", Req."Sales Line No.") then begin
                     if SalesLine."Shipment Date" <> 0D then
                         TransferLine."Shipment Date" := SalesLine."Shipment Date";
+                    // Same link the vendor's "create transfer order from sales order" writes; it is what
+                    // fills "Source No." on the transfer order card. Plain Modify, no Validate.
+                    RecRef.GetTable(SalesLine);
+                    if OptField.TrySetText(RecRef, 50380, 'AWSTransferOrderNo', TransferLine."Document No.") and
+                       OptField.TrySetInteger(RecRef, 50390, 'AWSTransferOrderLineNo', TransferLine."Line No.") and
+                       OptField.TrySetDecimal(RecRef, 50400, 'AWSTransferQuantity', TransferLine.Quantity)
+                    then
+                        RecRef.Modify()
+                    else
+                        Skipped := Skipped + ', sales line link not written';
+                end else
+                    Skipped := Skipped + ', sales line not found';
             TransferLine.Modify();
         end;
 
