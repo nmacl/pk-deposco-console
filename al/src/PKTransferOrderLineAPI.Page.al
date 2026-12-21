@@ -49,6 +49,23 @@ page 60200 "PK Transfer Order Line API"
     var
         WebshopVarCode: Code[50];
 
+    // 2.34: lower the quantity of an unshipped line on an Open order; the full quantity removes the line
+    // (rules in "PK Transfer Line Reduce Mgt"):
+    //   POST .../bmiTransferOrderLines({systemId})/Microsoft.NAV.reduce  { "quantity": 2 }
+    [ServiceEnabled]
+    procedure reduce(var ActionContext: WebServiceActionContext; quantity: Decimal)
+    var
+        Mgt: Codeunit "PK Transfer Line Reduce Mgt";
+        TransferLine: Record "Transfer Line";
+    begin
+        TransferLine.GetBySystemId(Rec.SystemId);
+        Mgt.Reduce(TransferLine, quantity);
+        if TransferLine.Find() then
+            ActionContext.SetResultCode(WebServiceActionResultCode::Updated)
+        else
+            ActionContext.SetResultCode(WebServiceActionResultCode::Deleted);
+    end;
+
     trigger OnAfterGetRecord()
     var
         OptField: Codeunit "PK Optional Field";

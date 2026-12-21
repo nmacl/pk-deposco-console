@@ -37,6 +37,8 @@ permissionset 60200 "PK Deposco Read API"
         codeunit "PK Transfer Order Release Mgt" = X,
         codeunit "PK Purch Order Release Mgt" = X,
         codeunit "PK Sales Order Release Mgt" = X,
+        // 2.34: reduce bound action on the transfer line page; elevated writes are in the codeunit's Permissions.
+        codeunit "PK Transfer Line Reduce Mgt" = X,
         tabledata "PK Transfer Order Create" = RIMD,
         // 2.30: transfer order line create (bmiTransferOrderLineCreates); elevated writes are in the codeunit's Permissions.
         page "PK Transfer Line Create API" = X,
