@@ -78,7 +78,7 @@ page 60206 "PK Transfer Order Header API"
         ActionContext.SetResultCode(WebServiceActionResultCode::Get);
     end;
 
-    // 2.29: cancel = delete an Open, never-sent transfer order (rules in "PK Transfer Order Cancel Mgt"):
+    // 2.29: cancel = delete a never-sent transfer order; 2.34: a Released one is reopened first (rules in "PK Transfer Order Cancel Mgt"):
     //   POST .../bmiTransferHeaders({systemId})/Microsoft.NAV.cancel
     [ServiceEnabled]
     procedure cancel(var ActionContext: WebServiceActionContext)
@@ -101,6 +101,20 @@ page 60206 "PK Transfer Order Header API"
     begin
         TransferHeader.GetBySystemId(Rec.SystemId);
         Mgt.Release(TransferHeader);
+        ActionContext.SetResultCode(WebServiceActionResultCode::Updated);
+    end;
+
+    // 2.34: reopen a Released, never-sent transfer order so it can be changed (rules in "PK Transfer Order Cancel Mgt"):
+    //   POST .../bmiTransferHeaders({systemId})/Microsoft.NAV.reopen
+    [ServiceEnabled]
+    procedure reopen(var ActionContext: WebServiceActionContext)
+    var
+        Mgt: Codeunit "PK Transfer Order Cancel Mgt";
+        TransferHeader: Record "Transfer Header";
+    begin
+        TransferHeader.GetBySystemId(Rec.SystemId);
+        Mgt.CheckSafeToChange(TransferHeader, 'reopen');
+        Mgt.Reopen(TransferHeader);
         ActionContext.SetResultCode(WebServiceActionResultCode::Updated);
     end;
 
