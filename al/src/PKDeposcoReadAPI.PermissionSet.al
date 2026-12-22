@@ -44,6 +44,8 @@ permissionset 60200 "PK Deposco Read API"
         page "PK Transfer Line Create API" = X,
         codeunit "PK Transfer Line Create Mgt" = X,
         tabledata "PK Transfer Line Create" = RIMD,
+        // 2.35: sales line create (bmiSalesLineCreates), bypasses the page 46 web service.
+        page "PK Sales Line Create API" = X,
         tabledata "PK Transfer Ship Tracking" = RIMD,
         tabledata "Transfer Shipment Header" = RM,
         tabledata "Salesperson/Purchaser" = R,
@@ -82,7 +84,8 @@ permissionset 60200 "PK Deposco Read API"
         // Ship-only posting stages nothing itself, but Sales-Post reads/updates both the header
         // and the lines it posts, so R alone is not enough here. The elevated writes that posting
         // needs beyond this (shipment header/line, SKU auto-create) live on "PK Sales Ship Mgt".
-        tabledata "Sales Line" = RM,
+        // 2.35: bmiSalesLineCreates inserts sales lines directly (RIM; was RM).
+        tabledata "Sales Line" = RIM,
         tabledata "Sales Header" = RM,
         // Inventory-adjustment WRITE path: our buffer/log table + the item journal it posts through.
         tabledata "PK Inv Adjustment" = RIMD,
