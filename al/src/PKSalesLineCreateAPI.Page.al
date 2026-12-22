@@ -9,6 +9,7 @@
 //
 // Field order below IS the validation order for one POST: keys, type, no, variant, location,
 // quantity, unit price, then the decoration fields. No code runs per row on read.
+// Variant Code also sets Description/Description 2 like page 46's Redefine subscriber.
 // Decoration fields (owned by another extension, so no dependency) are set by number with a name
 // interlock and validated through the table's own triggers; sending one when the field does not
 // exist is an error, not a silent drop.
@@ -41,7 +42,26 @@ page 60246 "PK Sales Line Create API"
                 field(lineNo; Rec."Line No.") { }
                 field(type; Rec.Type) { }
                 field(no; Rec."No.") { }
-                field(variantCode; Rec."Variant Code") { }
+                field(variantCode; Rec."Variant Code")
+                {
+                    // Mirrors Redefine's page-46 rule (Pag46ItemVarOnAfterValidate): Item lines only, when
+                    // the item AND the item variant exist, Description = item description and
+                    // Description 2 = variant description. No Modify: the row is not inserted yet.
+                    trigger OnValidate()
+                    var
+                        Item: Record Item;
+                        ItemVar: Record "Item Variant";
+                    begin
+                        if Rec.Type <> Rec.Type::Item then
+                            exit;
+                        if not Item.Get(Rec."No.") then
+                            exit;
+                        if not ItemVar.Get(Rec."No.", Rec."Variant Code") then
+                            exit;
+                        Rec.Description := Item.Description;
+                        Rec."Description 2" := CopyStr(ItemVar.Description, 1, MaxStrLen(Rec."Description 2"));
+                    end;
+                }
                 field(locationCode; Rec."Location Code") { }
                 field(quantity; Rec.Quantity) { }
                 field(unitPrice; Rec."Unit Price") { }
