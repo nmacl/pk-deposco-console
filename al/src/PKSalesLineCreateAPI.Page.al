@@ -9,6 +9,11 @@
 //
 // Field order below IS the validation order for one POST: keys, type, no, variant, location,
 // quantity, unit price, then the decoration fields. No code runs per row on read.
+//
+//   PATCH .../bmiSalesLineCreates({systemId})   If-Match: *     { "quantity": 2 }  or  { "locationCode": "DROPSHIP" }
+// changes an existing line (2.37). Page 46 answers a quantity change on a DROPSHIP line with a
+// confirmation dialog from another extension, which an API call cannot answer; this page does not.
+// The table's own checks still run (an order that is not Open refuses the change).
 // Variant Code also sets Description/Description 2 like page 46's Redefine subscriber.
 // Decoration fields (owned by another extension, so no dependency) are set by number with a name
 // interlock and validated through the table's own triggers; sending one when the field does not
@@ -26,7 +31,7 @@ page 60246 "PK Sales Line Create API"
     ODataKeyFields = SystemId;
     DelayedInsert = true;
     InsertAllowed = true;
-    ModifyAllowed = false;
+    ModifyAllowed = true;
     DeleteAllowed = false;
     Editable = true;
 
@@ -111,6 +116,14 @@ page 60246 "PK Sales Line Create API"
             SetOptional(RecRef, 50432, 'Mockup_URL 3', MockupUrl3);
             RecRef.SetTable(Rec);
         end;
+        exit(true);
+    end;
+
+    // Decoration fields are only applied on insert; refuse them on a change, never drop them silently.
+    trigger OnModifyRecord(): Boolean
+    begin
+        if (LogoType + LogoNo + LogoLocation + LogoNo1 + LogoLocation1 + LogoNo2 + LogoLocation2 + MockupUrl1 + MockupUrl2 + MockupUrl3) <> '' then
+            Error('Decoration fields can only be set when the sales line is created.');
         exit(true);
     end;
 
